@@ -1,0 +1,46 @@
+#include <winver.h>
+#include <windows.h>
+#include <commctrl.h>
+#include "version.hpp"
+#pragma code_page(65001)
+
+101 ICON "flowscope.ico"
+1 24 "app.manifest"
+102 RCDATA "vendor/LICENSE.MIT"
+
+201 DIALOGEX 0, 0, 392, 208
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "昨日同段下载对比"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "", 2101, 8, 8, 376, 14
+    CONTROL "", 2102, "SysListView32", WS_TABSTOP | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER, 8, 26, 376, 151
+    DEFPUSHBUTTON "关闭", IDOK, 334, 184, 50, 16
+END
+
+1 VERSIONINFO
+FILEVERSION FLOWSCOPE_VER_MAJOR,FLOWSCOPE_VER_MINOR,FLOWSCOPE_VER_PATCH,FLOWSCOPE_VER_BUILD
+PRODUCTVERSION FLOWSCOPE_VER_MAJOR,FLOWSCOPE_VER_MINOR,FLOWSCOPE_VER_PATCH,FLOWSCOPE_VER_BUILD
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "FlowScope 流量监控\0"
+            VALUE "FileVersion", FLOWSCOPE_VERSION_FULL_STR "\0"
+            VALUE "InternalName", "FlowScope\0"
+            VALUE "OriginalFilename", "FlowScope.exe\0"
+            VALUE "ProductName", "FlowScope\0"
+            VALUE "ProductVersion", FLOWSCOPE_VERSION_STR "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

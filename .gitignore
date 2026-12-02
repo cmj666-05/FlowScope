@@ -1,0 +1,29 @@
+# Build outputs & binaries
+build/
+/dist/
+*.exe
+*.dll
+*.o
+*.obj
+*.res
+*.pdb
+*.exp
+*.lib
+
+# Runtime data & logs
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+settings.ini
+settings.ini.tmp
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vs/
+.idea/
+*.user
+*.suo
