@@ -13,6 +13,23 @@ struct MinuteBucket {
 };
 using MinuteBatches = std::map<MinuteBucket, Tally>;
 using ProxyByDay = std::map<int, Bytes>;
+struct Peak {
+    int second{};
+    std::wstring path;
+    uint64_t upload{}, download{}, top{};
+    uint64_t rate() const { return upload+download; }
+};
+struct ExtraBatch {
+    std::map<std::pair<int,Basis>, Bytes> sources;
+    std::map<MinuteBucket,Peak> peaks;
+    void record(MinuteBucket key, const Peak& peak) {
+        if (peak.rate() && peaks[key].rate()<peak.rate()) peaks[key]=peak;
+    }
+    void merge(const ExtraBatch& other) {
+        for (auto& [k,b]:other.sources) sources[k]+=b;
+        for (auto& [k,v]:other.peaks) record(k,v);
+    }
+};
 struct ProxyUsage { Bytes bytes; bool partial{}; };
 struct DownloadMinute {
     int day{}, minute{}, mode{};
@@ -50,7 +67,7 @@ public:
 };
 
 struct DownloadChange { std::wstring app; int64_t today{}, yesterday{}; };
-struct DayComparison { bool ready{}; int until{}; int64_t delta{}; std::vector<DownloadChange> apps; };
+struct DayComparison { bool ready{}; int until{}; int64_t delta{}; std::vector<DownloadChange> apps; int matched{}; uint64_t yesterdayTotal{}, todayTotal{}; };
 struct Usage {
     int period{};
     std::wstring app;
@@ -72,10 +89,14 @@ struct History {
     History& operator=(const History&) = delete;
     bool ready() const;
     std::wstring lastError() const;
-    bool write(const Batches& values, const std::vector<DownloadMinute>& minutes = {}, const ProxyByDay& proxy = {}, const MinuteBatches& recent = {});
+    bool write(const Batches& values, const std::vector<DownloadMinute>& minutes = {}, const ProxyByDay& proxy = {}, const MinuteBatches& recent = {}, const ExtraBatch& extra = {});
+    std::map<int,ProxyUsage> proxyDays(int first, int last);
+    std::map<Basis,Bytes> sources(int first,int last);
+    std::vector<std::pair<int,Peak>> peaks(int mode,int first,int last,const std::wstring& path={});
+    std::vector<SlotUsage> minuteSeries(int mode,int day,const std::wstring& path={});
     ProxyUsage dailyProxy(int day);
-    bool pruneMinutes(int firstDay);
-    DayComparison compareDownloads(int mode, int today, int yesterday, int until);
+    bool pruneMinutes(int firstDay, int recentFrom=0, int peaksFrom=0);
+    DayComparison compareDownloads(int mode, int today, int yesterday, int until, bool matchedOnly=false);
     bool prune(int before);
     std::vector<Usage> totals(int mode, int first, int last, int hour = -1);
     std::vector<Usage> sinceMinute(int mode, int first, int firstMinute, int last);

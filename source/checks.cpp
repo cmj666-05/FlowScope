@@ -97,15 +97,27 @@ int main() {
     const wchar_t* proxyCores[]{
         L"verge-mihomo.exe", L"verge-mihomo-alpha", L"C:\\Proxy\\mihomo.EXE", L"mihomo-alpha.exe",
         L"clash.exe", L"clash-meta.exe", L"clash-meta-alpha.exe", L"clash-verge-service.exe",
-        L"C:\\Program Files\\Clash Verge\\clash-verge.exe", L"mihomo-party.exe",
-        L"D:/Tools/Clash-Nyanpasu.exe", L"flclash.exe", L"sing-box.exe", L"xray.exe",
-        L"v2ray.exe", L"v2rayN.exe", L"clash-rs.exe", L"hysteria.exe", L"nekobox.exe", L"nekoray.exe",
+        L"C:\\Program Files\\Clash Verge\\clash-verge.exe", L"mihomo-party.exe", L"clash-party.exe",
+        L"D:/Tools/Clash-Nyanpasu.exe", L"flclash.exe", L"D:\\FlClash\\FlClashCore.exe",
+        L"FlClashHelperService.exe", L"sing-box.exe", L"xray.exe",
+        L"v2ray.exe", L"v2rayN.exe", L"clash-rs.exe", L"hysteria.exe", L"hysteria2.exe",
+        L"nekobox.exe", L"nekobox_core.exe", L"nekoray.exe", L"hiddifycli.exe",
+        L"ss-local.exe", L"trojan-go.exe", L"privoxy.exe", L"gost.exe",
     };
     for (const auto* name : proxyCores) {
         if (!engine(name)) {
             std::cerr << "Expected engine() == true\n";
             return 11;
         }
+    }
+    if (!isProxyCoreProcess(L"D:\\FlClash\\FlClashCore.exe") ||
+        !isProxyCoreProcess(L"xray.exe") ||
+        !isProxyCoreProcess(L"sing-box.exe") ||
+        isProxyCoreProcess(L"FlClashHelperService.exe") ||
+        isProxyCoreProcess(L"clash-verge-service.exe") ||
+        isProxyCoreProcess(L"chrome.exe")) {
+        std::cerr << "Unexpected isProxyCoreProcess() classification\n";
+        return 11;
     }
     const wchar_t* normalApps[]{
         L"chrome.exe", L"C:\\Tools\\curl.exe", L"C:\\Program Files\\FlowScope\\FlowScope.exe",

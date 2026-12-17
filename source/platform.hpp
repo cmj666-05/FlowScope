@@ -1,4 +1,6 @@
 #pragma once
+#include "updater.hpp"
+#include "insights.hpp"
 #include <windows.h>
 #include <string>
 #include <string_view>
@@ -8,7 +10,7 @@ struct Preferences {
     int retention{90};
     bool elevateOnLaunch{true};
     bool autoCheckUpdates{true};
-    std::wstring updateSourceUrl{L"https://flow.cmjjj.com/flowscope/latest.json"};
+    std::wstring updateSourceUrl{kDefaultUpdateSourceUrl};
     std::wstring skippedVersion;
     std::wstring clashEndpoint;
     std::wstring clashSecret;
@@ -17,6 +19,9 @@ struct Preferences {
     bool glassMode{true};
     bool highPerfCache{true};
     bool enableDiagLog{false};
+    insights::Options insights;
+    bool legacySecret{}, secretUnreadable{};
+    std::wstring lockedSecret;
 };
 std::wstring defaultDirectory();
 int localDay(int offset = 0);

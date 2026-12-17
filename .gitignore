@@ -27,3 +27,8 @@ desktop.ini
 .idea/
 *.user
 *.suo
+
+# Local verification and isolated runtime data
+/.flowscope-local/
+/isolated-data/
+/server/__pycache__/

@@ -150,11 +150,19 @@ std::wstring appName(const std::wstring& path) {
     auto at = path.find_last_of(L"/\\");
     return at == std::wstring::npos ? path : path.substr(at + 1);
 }
-bool engine(const std::wstring& path) {
+namespace {
+std::wstring normalizedExeStem(const std::wstring& path) {
     auto name = appName(path);
     std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return std::towlower(c); });
     if (name.ends_with(L".exe")) name.resize(name.size() - 4);
-    static constexpr std::array<std::wstring_view, 20> kProxyEngines{
+    return name;
+}
+}
+
+bool isProxyCoreProcess(const std::wstring& path) {
+    const auto name = normalizedExeStem(path);
+    if (name.empty()) return false;
+    static constexpr std::array<std::wstring_view, 31> kProxyCores{
         L"verge-mihomo",
         L"verge-mihomo-alpha",
         L"mihomo",
@@ -162,21 +170,59 @@ bool engine(const std::wstring& path) {
         L"clash",
         L"clash-meta",
         L"clash-meta-alpha",
-        L"clash-verge-service",
-        L"clash-verge",
-        L"mihomo-party",
-        L"clash-nyanpasu",
-        L"flclash",
+        L"clash-rs",
+        L"clash-win64",
+        L"clash-win32",
+        L"flclashcore",
         L"sing-box",
+        L"sing-box-core",
         L"xray",
         L"v2ray",
-        L"v2rayn",
-        L"clash-rs",
         L"hysteria",
+        L"hysteria2",
+        L"nekobox_core",
+        L"nekoray_core",
+        L"hiddifycli",
+        L"hiddify-core",
+        L"ss-local",
+        L"sslocal",
+        L"shadowsocks",
+        L"shadowsocksr",
+        L"trojan",
+        L"trojan-go",
+        L"naive",
+        L"privoxy",
+        L"gost",
+        L"tuic-client",
+    };
+    return std::find(kProxyCores.begin(), kProxyCores.end(), std::wstring_view(name)) != kProxyCores.end();
+}
+
+bool engine(const std::wstring& path) {
+    if (isProxyCoreProcess(path)) return true;
+    const auto name = normalizedExeStem(path);
+    if (name.empty()) return false;
+    static constexpr std::array<std::wstring_view, 18> kProxyClientsAndHelpers{
+        L"clash-verge-service",
+        L"clash-verge",
+        L"clash-verge-rev",
+        L"mihomo-party",
+        L"mihomo-party-service",
+        L"clash-party",
+        L"clash-nyanpasu",
+        L"nyanpasu-service",
+        L"clash-for-windows",
+        L"flclash",
+        L"flclashhelperservice",
+        L"v2rayn",
         L"nekobox",
         L"nekoray",
+        L"hiddify",
+        L"juicity-client",
+        L"dae",
+        L"daed",
     };
-    return std::find(kProxyEngines.begin(), kProxyEngines.end(), std::wstring_view(name)) != kProxyEngines.end();
+    return std::find(kProxyClientsAndHelpers.begin(), kProxyClientsAndHelpers.end(), std::wstring_view(name)) != kProxyClientsAndHelpers.end();
 }
 Tally Counter::update(const Snapshot& s, const std::function<std::wstring(const Link&)>& resolve, Bytes* external) {
     if (external) *external = {};

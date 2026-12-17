@@ -14,8 +14,8 @@ struct Request {
     Scope scope;
     std::wstring search;
     int view{}, granularity{}, drillDay{}, drillHour{-1}, sortColumn{3};
-    bool descending{}, compare{};
-    int yesterday{}, until{};
+    bool descending{}, compare{}, matchedOnly{};
+    int yesterday{}, until{}, detail{};
     uint64_t revision{};
     bool operator==(const Request&) const = default;
 };
@@ -27,6 +27,9 @@ struct Page {
     Bytes total;
     fs_chart::ChartModel chart;
     DayComparison comparison;
+    std::vector<std::pair<int,Peak>> peaks;
+    std::vector<SlotUsage> minutes;
+    bool needsApp{};
     bool available{};
 };
 
@@ -85,7 +88,20 @@ public:
                 [&](const std::wstring& path) { return page.names.contains(path); },
                 [&](const std::wstring& path) { return labels.at(path); }, 10);
         }
-        if (r.compare) page.comparison = db.compareDownloads(r.scope.mode, r.scope.last, r.yesterday, r.until);
+        if (r.compare) page.comparison = db.compareDownloads(r.scope.mode, r.scope.last, r.yesterday, r.until, r.matchedOnly);
+        // Read details on the same worker, using the same scope and revision as the KPI strip.
+        if (r.detail==1 || r.detail==2) {
+            const int day=r.drillDay ? r.drillDay : r.scope.last;
+            std::wstring path=r.scope.exactPath;
+            if (path.empty() && !r.search.empty()) {
+                if (page.names.size()==1) path=page.names.begin()->first;
+                else page.needsApp=true;
+            }
+            if (!page.needsApp && r.detail==1)
+                page.peaks=db.peaks(r.scope.mode,r.drillDay?day:r.scope.first,day,path);
+            if (!page.needsApp && r.detail==2)
+                page.minutes=db.minuteSeries(r.scope.mode,day,path);
+        }
         page.available = true;
         return page;
     }

@@ -1,6 +1,7 @@
 #include "platform.hpp"
 #include "common.hpp"
 #include "version.hpp"
+#include "settings_codec.hpp"
 #include <shlobj.h>
 #include <shellapi.h>
 #include <sddl.h>
@@ -93,6 +94,7 @@ bool makeStartupTask(ITaskService* service, const std::wstring& sid, const std::
         SUCCEEDED(triggers->Create(TASK_TRIGGER_LOGON, trigger.out())) &&
         SUCCEEDED(trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(logon.out()))) &&
         SUCCEEDED(logon->put_UserId(Bstr(sid))) &&
+        SUCCEEDED(logon->put_Delay(Bstr(L"PT3S"))) &&
         SUCCEEDED(logon->put_Enabled(VARIANT_TRUE)) &&
         SUCCEEDED(task->get_Actions(actions.out())) &&
         SUCCEEDED(actions->Create(TASK_ACTION_EXEC, action.out())) &&
@@ -299,6 +301,7 @@ int localHour() { SYSTEMTIME t{}; GetLocalTime(&t); return t.wHour; }
 Preferences readPreferences(const std::wstring& directory, bool checkAutostart) {
     if (directory.empty()) return {};
     Preferences p{};
+    bool protectedKey = false;
     if (auto content = readSettingsText(directory + L"\\settings.ini")) {
         bool inSection = false;
         size_t pos = 0;
@@ -326,8 +329,17 @@ Preferences readPreferences(const std::wstring& directory, bool checkAutostart) 
             else if (key == L"autocheckupdates") p.autoCheckUpdates = parseIniBool(val, p.autoCheckUpdates);
             else if (key == L"updatesourceurl") p.updateSourceUrl = sanitizeIniValue(unquoteIniValue(val));
             else if (key == L"skippedversion") p.skippedVersion = sanitizeIniValue(unquoteIniValue(val));
-            else if (key == L"clashendpoint") p.clashEndpoint = sanitizeIniValue(unquoteIniValue(val));
-            else if (key == L"clashsecret") p.clashSecret = sanitizeIniValue(unquoteIniValue(val));
+            else if (key == L"clashendpoint" || key == L"proxyendpoint") p.clashEndpoint = sanitizeIniValue(unquoteIniValue(val));
+            else if (key == L"insights") p.insights = decodeOptions(val);
+            else if (key == L"clashsecretdpapi") {
+                protectedKey = true;
+                p.clashSecret.clear();
+                p.secretUnreadable = !openSecret(val,p.clashSecret);
+                if (p.secretUnreadable) p.lockedSecret = val;
+            } else if (key == L"clashsecret" || key == L"proxysecret") {
+                p.legacySecret = true;
+                if (!protectedKey) p.clashSecret = sanitizeIniValue(unquoteIniValue(val));
+            }
             else if (key == L"etwexcludeloopback") p.etwExcludeLoopback = parseIniBool(val, p.etwExcludeLoopback);
             else if (key == L"thememode") p.themeMode = parseThemeMode(val, p.themeMode);
             else if (key == L"glassmode") p.glassMode = parseIniBool(val, p.glassMode);
@@ -335,7 +347,7 @@ Preferences readPreferences(const std::wstring& directory, bool checkAutostart) 
             else if (key == L"enablediaglog") p.enableDiagLog = parseIniBool(val, p.enableDiagLog);
         }
     }
-    if (fsutil::trimWide(p.updateSourceUrl).empty()) p.updateSourceUrl = Preferences{}.updateSourceUrl;
+    if (fsutil::trimWide(p.updateSourceUrl).empty()) p.updateSourceUrl = kDefaultUpdateSourceUrl;
     if (p.retention != 0 && p.retention != 30 && p.retention != 90 && p.retention != 180 && p.retention != 365) p.retention = 90;
     p.themeMode = std::clamp(p.themeMode, 0, 2);
     p.autostart = checkAutostart ? registeredStartup() : false;
@@ -349,6 +361,9 @@ bool savePreferences(const std::wstring& directory, Preferences p, DWORD* error)
     CreateDirectoryW(directory.c_str(), nullptr);
     p.themeMode = std::clamp(p.themeMode, 0, 2);
     const auto file = directory + L"\\settings.ini", temp = file + L".tmp";
+    std::string cipher;
+    if (p.secretUnreadable && p.clashSecret.empty()) cipher = fsutil::wideToUtf8(p.lockedSecret);
+    else if (!sealSecret(p.clashSecret, cipher)) return failed(GetLastError());
     const auto data = "[FlowScope]\r\nSilent=" + std::to_string(p.silent ? 1 : 0) +
         "\r\nCloseToTray=" + std::to_string(p.closeToTray ? 1 : 0) +
         "\r\nRetention=" + std::to_string(p.retention) +
@@ -357,12 +372,13 @@ bool savePreferences(const std::wstring& directory, Preferences p, DWORD* error)
         "\r\nUpdateSourceUrl=" + fsutil::wideToUtf8(sanitizeIniValue(p.updateSourceUrl)) +
         "\r\nSkippedVersion=" + fsutil::wideToUtf8(sanitizeIniValue(p.skippedVersion)) +
         "\r\nClashEndpoint=" + fsutil::wideToUtf8(sanitizeIniValue(p.clashEndpoint)) +
-        "\r\nClashSecret=" + fsutil::wideToUtf8(sanitizeIniValue(p.clashSecret)) +
+        "\r\nClashSecretDPAPI=" + cipher + "\r\nInsights=" + encodeOptions(p.insights) +
         "\r\nEtwExcludeLoopback=" + std::to_string(p.etwExcludeLoopback ? 1 : 0) +
         "\r\nThemeMode=" + std::to_string(p.themeMode) +
         "\r\nGlassMode=" + std::to_string(p.glassMode ? 1 : 0) +
         "\r\nHighPerfCache=" + std::to_string(p.highPerfCache ? 1 : 0) +
         "\r\nEnableDiagLog=" + std::to_string(p.enableDiagLog ? 1 : 0) + "\r\n";
+    if (data.size() > 256*1024) return failed(ERROR_FILE_TOO_LARGE);
     HANDLE handle = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return failed(GetLastError());
     DWORD written{}, code = ERROR_SUCCESS;

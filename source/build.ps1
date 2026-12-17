@@ -36,7 +36,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$dir/History.Checks.exe"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $compiler @flags '-DNOMINMAX' '-DUNICODE' '-D_UNICODE' '-D_WIN32_WINNT=0x0A00' "$root/updater.cpp" "$root/platform.cpp" "$root/updater-check.cpp" -o "$dir/Updater.Checks.exe" '-lws2_32' '-lole32' '-loleaut32' '-ltaskschd' '-luuid' '-ladvapi32' '-lshell32'
+& $compiler @flags '-DNOMINMAX' '-DUNICODE' '-D_UNICODE' '-D_WIN32_WINNT=0x0A00' "$root/updater.cpp" "$root/platform.cpp" "$root/updater-check.cpp" -o "$dir/Updater.Checks.exe" '-lws2_32' '-lole32' '-loleaut32' '-lcrypt32' '-ltaskschd' '-luuid' '-ladvapi32' '-lshell32'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$dir/Updater.Checks.exe"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -47,5 +47,5 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & "$root/make-icon.ps1" -Path "$dir/flowscope.ico" -SourcePng "$root/app_icon.png"
 & (Get-Command windres.exe).Source --codepage=65001 -I $dir -I $root "$root/app.rc" "$dir/FlowScope.res.o"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $compiler @flags '-municode' '-mwindows' '-DNOMINMAX' '-DUNICODE' '-D_UNICODE' '-D_WIN32_WINNT=0x0A00' "$root/app_identity.cpp" "$root/accounting.cpp" "$root/collector.cpp" "$root/history.cpp" "$root/platform.cpp" "$root/updater.cpp" "$root/ui.cpp" "$dir/FlowScope.res.o" '-o' "$dir/FlowScope.exe" '-liphlpapi' '-lws2_32' '-ldwmapi' '-lcomctl32' '-lcomdlg32' '-ladvapi32' '-lgdi32' '-lgdiplus' '-lshell32' '-lole32' '-loleaut32' '-ltaskschd' '-luuid'
+& $compiler @flags '-municode' '-mwindows' '-DNOMINMAX' '-DUNICODE' '-D_UNICODE' '-D_WIN32_WINNT=0x0A00' "$root/app_identity.cpp" "$root/accounting.cpp" "$root/collector.cpp" "$root/history.cpp" "$root/platform.cpp" "$root/updater.cpp" "$root/ui.cpp" "$dir/FlowScope.res.o" '-o' "$dir/FlowScope.exe" '-liphlpapi' '-lws2_32' '-ldwmapi' '-lcomctl32' '-lcomdlg32' '-ladvapi32' '-lgdi32' '-lgdiplus' '-lshell32' '-lole32' '-loleaut32' '-lcrypt32' '-ltaskschd' '-luuid'
 exit $LASTEXITCODE

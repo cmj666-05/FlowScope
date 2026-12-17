@@ -22,6 +22,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "common.hpp"
 #include "core.hpp"
@@ -30,6 +31,9 @@
 namespace {
 constexpr size_t kMaxHttpResponseBytes = 8 * 1024 * 1024;
 constexpr ULONGLONG kProxyTimeoutMs = 2200;
+constexpr ULONGLONG kProbeTimeoutMs = 350;
+constexpr ULONGLONG kEnvRefreshMs = 2500;
+constexpr ULONGLONG kApiReprobeMs = 8000;
 constexpr ULONGLONG kPidCacheTtlMs = 10000;
 constexpr size_t kPidCacheMaxEntries = 2048;
 constexpr uint64_t kClockSkewTolerance = 50000000ULL; // 5s in 100ns FILETIME units
@@ -299,44 +303,68 @@ std::optional<HttpEndpoint> parseHttpEndpoint(std::wstring_view raw) {
     return HttpEndpoint{hostUtf8, portStr, std::move(hostHeader), std::move(reqPath)};
 }
 
-std::wstring scanPipePattern(const wchar_t* pattern, std::wstring_view preferredPrefix) {
+void appendCandidatePipes(const wchar_t* pattern, std::wstring_view preferredPrefix, std::vector<std::wstring>& out) {
     WIN32_FIND_DATAW info{};
     HANDLE find = FindFirstFileW(pattern, &info);
-    if (find == INVALID_HANDLE_VALUE) return {};
-    std::wstring best;
-    std::wstring bestLower;
+    if (find == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> preferred;
+    std::vector<std::wstring> others;
     const std::wstring prefLower = fsutil::asciiLower(preferredPrefix);
     do {
         std::wstring name = info.cFileName;
-        std::wstring lower = fsutil::asciiLower(name);
-        if (best.empty() ||
-            (!prefLower.empty() && lower.starts_with(prefLower) && !bestLower.starts_with(prefLower))) {
-            best = std::move(name);
-            bestLower = std::move(lower);
-        }
+        if (!::isProxyPipeCandidateName(name)) continue;
+        std::wstring full = L"\\\\.\\pipe\\" + name;
+        const std::wstring lower = fsutil::asciiLower(name);
+        if (!prefLower.empty() && lower.starts_with(prefLower)) preferred.push_back(std::move(full));
+        else others.push_back(std::move(full));
     } while (FindNextFileW(find, &info));
     FindClose(find);
-    return best.empty() ? std::wstring{} : (L"\\\\.\\pipe\\" + best);
+    auto pushUnique = [&](std::vector<std::wstring>& src) {
+        for (auto& item : src) {
+            const auto low = fsutil::asciiLower(item);
+            const bool dup = std::any_of(out.begin(), out.end(), [&](const std::wstring& existing) {
+                return fsutil::asciiLower(existing) == low;
+            });
+            if (!dup) out.push_back(std::move(item));
+        }
+    };
+    pushUnique(preferred);
+    pushUnique(others);
 }
 
-std::wstring discoverPipe() {
-    if (auto p = scanPipePattern(L"\\\\.\\pipe\\verge-mihomo-*", L"verge-mihomo-production-"); !p.empty()) return p;
-    if (auto p = scanPipePattern(L"\\\\.\\pipe\\mihomo-*", {}); !p.empty()) return p;
-    return scanPipePattern(L"\\\\.\\pipe\\clash-*", {});
+std::vector<std::wstring> discoverCandidatePipes() {
+    std::vector<std::wstring> out;
+    appendCandidatePipes(L"\\\\.\\pipe\\verge-mihomo-*", L"verge-mihomo-production-", out);
+    appendCandidatePipes(L"\\\\.\\pipe\\mihomo-*", L"mihomo-party-", out);
+    appendCandidatePipes(L"\\\\.\\pipe\\clash-nyanpasu*", {}, out);
+    appendCandidatePipes(L"\\\\.\\pipe\\nyanpasu-*", {}, out);
+    appendCandidatePipes(L"\\\\.\\pipe\\clash-party*", {}, out);
+    appendCandidatePipes(L"\\\\.\\pipe\\clash-*", {}, out);
+    return out;
 }
 
-Result<std::string> readFromPipe(const std::wstring& path, const std::wstring& secret, bool* openFailedOut = nullptr) {
+std::wstring friendlyPipeApiLabel(std::wstring_view pipePath) {
+    const auto low = fsutil::asciiLower(pipePath);
+    if (low.find(L"verge-mihomo") != std::wstring::npos) return L"Clash Verge";
+    if (low.find(L"mihomo-party") != std::wstring::npos || low.find(L"clash-party") != std::wstring::npos)
+        return L"Mihomo Party";
+    if (low.find(L"nyanpasu") != std::wstring::npos) return L"Clash Nyanpasu";
+    return L"Mihomo";
+}
+
+Result<std::string> readFromPipe(const std::wstring& path, const std::wstring& secret,
+                                 bool* openFailedOut = nullptr, ULONGLONG timeoutMs = kProxyTimeoutMs) {
     if (openFailedOut) *openFailedOut = false;
     Handle pipe{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr)};
     if (!pipe) {
         if (openFailedOut) *openFailedOut = true;
-        return {std::nullopt, L"Clash Verge 本机接口暂不可用"};
+        return {std::nullopt, L"代理控制接口暂不可用"};
     }
     Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!event) return {std::nullopt, L"无法创建采集事件"};
 
-    const ULONGLONG deadline = GetTickCount64() + kProxyTimeoutMs;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     auto io = [&](bool read, char* p, DWORD len, DWORD& size, std::wstring& err) -> int {
         // Returns: 1 = ok, 0 = EOF (read), -1 = error
         OVERLAPPED op{};
@@ -350,14 +378,14 @@ Result<std::string> readFromPipe(const std::wstring& path, const std::wstring& s
             if (WaitForSingleObject(event, waitMs) != WAIT_OBJECT_0) {
                 CancelIoEx(pipe, &op);
                 GetOverlappedResult(pipe, &op, &size, TRUE);
-                err = L"Clash Verge 本机接口响应超时";
+                err = L"代理控制接口响应超时";
                 return -1;
             }
             if (GetOverlappedResult(pipe, &op, &size, FALSE)) return 1;
             error = GetLastError();
         }
         if (read && (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA)) return 0;
-        err = read ? L"读取 Clash Verge 本机接口失败" : L"无法发送本机采集请求";
+        err = read ? L"读取代理控制接口失败" : L"无法发送本机采集请求";
         return -1;
     };
 
@@ -389,7 +417,7 @@ Result<std::string> readFromPipe(const std::wstring& path, const std::wstring& s
     return {std::move(data), {}};
 }
 
-Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secret) {
+Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secret, ULONGLONG timeoutMs = kProxyTimeoutMs) {
     WsaGuard wsa;
     if (!wsa.ok) return {std::nullopt, L"无法初始化网络组件"};
 
@@ -399,10 +427,10 @@ Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secr
     hints.ai_protocol = IPPROTO_TCP;
     AddrInfoGuard resolved;
     if (getaddrinfo(ep.host.c_str(), ep.port.c_str(), &hints, &resolved.list) != 0 || !resolved.list) {
-        return {std::nullopt, L"无法解析 Clash API 地址"};
+        return {std::nullopt, L"无法解析代理 API 地址"};
     }
 
-    const ULONGLONG deadline = GetTickCount64() + kProxyTimeoutMs;
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     auto remainingMs = [deadline]() -> ULONGLONG {
         const ULONGLONG now = GetTickCount64();
         return now < deadline ? (deadline - now) : 0;
@@ -441,27 +469,27 @@ Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secr
             }
         }
     }
-    if (!sock) return {std::nullopt, L"无法连接到 Clash API 接口"};
+    if (!sock) return {std::nullopt, L"无法连接到代理 API 接口"};
 
     const std::string request = buildConnectionsRequest(ep.path, ep.hostHeader, secret);
     size_t sent = 0;
     while (sent < request.size()) {
         const ULONGLONG rem = remainingMs();
-        if (rem == 0) return {std::nullopt, L"Clash API 请求超时"};
+        if (rem == 0) return {std::nullopt, L"代理 API 请求超时"};
         fd_set writeSet{};
         FD_ZERO(&writeSet);
         FD_SET(sock.s, &writeSet);
         timeval tv{long(rem / 1000), long((rem % 1000) * 1000)};
         const int sel = select(0, nullptr, &writeSet, nullptr, &tv);
-        if (sel == 0) return {std::nullopt, L"Clash API 请求超时"};
-        if (sel < 0) return {std::nullopt, L"无法发送 Clash API 采集请求"};
+        if (sel == 0) return {std::nullopt, L"代理 API 请求超时"};
+        if (sel < 0) return {std::nullopt, L"无法发送代理 API 采集请求"};
         const int n = send(sock.s, request.data() + sent, int(std::min<size_t>(request.size() - sent, 65536)), 0);
         if (n > 0) {
             sent += size_t(n);
         } else if (n == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK) {
             continue;
         } else {
-            return {std::nullopt, L"无法发送 Clash API 采集请求"};
+            return {std::nullopt, L"无法发送代理 API 采集请求"};
         }
     }
 
@@ -469,14 +497,14 @@ Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secr
     char block[16384];
     for (;;) {
         const ULONGLONG rem = remainingMs();
-        if (rem == 0) return {std::nullopt, L"Clash API 响应超时"};
+        if (rem == 0) return {std::nullopt, L"代理 API 响应超时"};
         fd_set readSet{};
         FD_ZERO(&readSet);
         FD_SET(sock.s, &readSet);
         timeval tv{long(rem / 1000), long((rem % 1000) * 1000)};
         const int sel = select(0, &readSet, nullptr, nullptr, &tv);
-        if (sel == 0) return {std::nullopt, L"Clash API 响应超时"};
-        if (sel < 0) return {std::nullopt, L"读取 Clash API 响应失败"};
+        if (sel == 0) return {std::nullopt, L"代理 API 响应超时"};
+        if (sel < 0) return {std::nullopt, L"读取代理 API 响应失败"};
         const int n = recv(sock.s, block, int(sizeof(block)), 0);
         if (n > 0) {
             if (data.size() + size_t(n) > kMaxHttpResponseBytes) {
@@ -488,55 +516,42 @@ Result<std::string> readFromTcp(const HttpEndpoint& ep, const std::wstring& secr
         } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
             continue;
         } else {
-            return {std::nullopt, L"读取 Clash API 响应失败"};
+            return {std::nullopt, L"读取代理 API 响应失败"};
         }
     }
     return {std::move(data), {}};
 }
 
-Result<Snapshot> readProxy(const ClashConfig& config, std::wstring& cachedPipe, bool& usedHttpOut) {
-    usedHttpOut = false;
-    const std::wstring_view endpoint = fsutil::trimWide(config.endpoint);
-    Result<std::string> raw;
-
-    if (endpoint.empty()) {
-        if (cachedPipe.empty()) cachedPipe = discoverPipe();
-        if (cachedPipe.empty()) return {std::nullopt, L"未找到 Clash Verge / Mihomo 本机接口"};
-        bool openFailed = false;
-        raw = readFromPipe(cachedPipe, config.secret, &openFailed);
-        if (!raw && openFailed) {
-            std::wstring fresh = discoverPipe();
-            if (!fresh.empty() && fresh != cachedPipe) {
-                cachedPipe = std::move(fresh);
-                raw = readFromPipe(cachedPipe, config.secret);
-            }
-        }
-    } else {
-        const std::wstring lower = fsutil::asciiLower(endpoint);
-        if (lower.starts_with(L"\\\\.\\pipe\\")) {
-            raw = readFromPipe(std::wstring(endpoint), config.secret);
-        } else if (lower.starts_with(L"http://")) {
-            usedHttpOut = true;
-            auto parsed = parseHttpEndpoint(endpoint);
-            if (!parsed) return {std::nullopt, L"无效的 Clash API HTTP 地址"};
-            raw = readFromTcp(*parsed, config.secret);
-        } else if (lower.starts_with(L"https://")) {
-            return {std::nullopt, L"Mihomo 本机接口暂不支持 HTTPS 端点，请使用 http:// 或命名管道"};
-        } else {
-            return {std::nullopt, L"无效的 Clash API 端点格式（仅支持命名管道或 http://host:port）"};
-        }
-    }
-
-    if (!raw) return {std::nullopt, std::move(raw.error)};
-
+Result<Snapshot> parseProxyHttpResponse(const std::string& raw, int* httpStatusOut = nullptr) {
     std::wstring err;
     int status = 0;
-    auto body = ::extractHttpBody(*raw.value, &status, &err);
-    if (!body) return {std::nullopt, err.empty() ? L"Mihomo 本机接口返回异常" : std::move(err)};
+    auto body = ::extractHttpBody(raw, &status, &err);
+    if (httpStatusOut) *httpStatusOut = status;
+    if (!body) return {std::nullopt, err.empty() ? L"代理控制接口返回异常" : std::move(err)};
 
     auto snapshot = ::parseMihomoSnapshotJson(*body, &err);
-    if (!snapshot) return {std::nullopt, err.empty() ? L"Mihomo 返回的流量计数无效" : std::move(err)};
+    if (!snapshot) return {std::nullopt, err.empty() ? L"代理控制接口返回的流量计数无效" : std::move(err)};
     return {std::move(snapshot), {}};
+}
+
+Result<Snapshot> readExplicitClashApi(std::wstring_view endpoint, const std::wstring& secret, std::wstring& statusLabelOut) {
+    const std::wstring lower = fsutil::asciiLower(endpoint);
+    Result<std::string> raw;
+    if (lower.starts_with(L"\\\\.\\pipe\\")) {
+        statusLabelOut = friendlyPipeApiLabel(endpoint);
+        raw = readFromPipe(std::wstring(endpoint), secret);
+    } else if (lower.starts_with(L"http://")) {
+        auto parsed = parseHttpEndpoint(endpoint);
+        if (!parsed) return {std::nullopt, L"无效的代理 API HTTP 地址"};
+        statusLabelOut = fsutil::utf8ToWide(parsed->hostHeader);
+        raw = readFromTcp(*parsed, secret);
+    } else if (lower.starts_with(L"https://")) {
+        return {std::nullopt, L"代理控制接口暂不支持 HTTPS 端点，请使用 http://、host:port 或命名管道"};
+    } else {
+        return {std::nullopt, L"无效的代理端点格式（支持 host:port、proxy://、http:// 或命名管道）"};
+    }
+    if (!raw) return {std::nullopt, std::move(raw.error)};
+    return parseProxyHttpResponse(*raw.value);
 }
 
 struct IP {
@@ -761,14 +776,190 @@ bool isIpv6LoopbackBytes(const unsigned char* b) noexcept {
     return b[10] == 0xFF && b[11] == 0xFF && b[12] == 127;
 }
 
-struct Etw {
+bool normalizePacketIp(bool ipv6, const unsigned char* raw, uint8_t& familyOut, unsigned char out[16]) noexcept {
+    std::memset(out, 0, 16);
+    if (!ipv6) {
+        familyOut = AF_INET;
+        std::memcpy(out, raw, 4);
+        return true;
+    }
+    static constexpr unsigned char kV4MappedPrefix[12]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    if (std::memcmp(raw, kV4MappedPrefix, 12) == 0) {
+        familyOut = AF_INET;
+        std::memcpy(out, raw + 12, 4);
+        return true;
+    }
+    familyOut = AF_INET6;
+    std::memcpy(out, raw, 16);
+    return true;
+}
+
+bool isNormalizedLoopback(uint8_t family, const unsigned char* ip) noexcept {
+    if (family == AF_INET) return ip[0] == 127;
+    if (family == AF_INET6) {
+        for (int i = 0; i < 15; ++i) {
+            if (ip[i] != 0) return false;
+        }
+        return ip[15] == 1;
+    }
+    return false;
+}
+
+bool isNormalizedNonRoutablePeer(uint8_t family, const unsigned char* ip) noexcept {
+    if (family == AF_INET) {
+        return ip[0] == 0 || ip[0] == 127 || ip[0] >= 224 || (ip[0] == 169 && ip[1] == 254);
+    }
+    if (family == AF_INET6) {
+        if (isNormalizedLoopback(family, ip)) return true;
+        bool allZero = true;
+        for (int i = 0; i < 16; ++i) {
+            if (ip[i] != 0) { allZero = false; break; }
+        }
+        if (allZero) return true;
+        if (ip[0] == 0xFF) return true; // Multicast
+        if (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80) return true; // Link-local fe80::/10
+        return false;
+    }
+    return true;
+}
+
+bool sameNormalizedIp(uint8_t famA, const unsigned char* ipA, uint8_t famB, const unsigned char* ipB) noexcept {
+    if (famA != famB) return false;
+    return std::memcmp(ipA, ipB, famA == AF_INET ? 4 : 16) == 0;
+}
+
+uint16_t readBe16(const unsigned char* p) noexcept {
+    return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+}
+
+#ifndef PROCESS_TRACE_MODE_RAW_TIMESTAMP
+#define PROCESS_TRACE_MODE_RAW_TIMESTAMP 0x00001000
+#endif
+
+uint64_t qpcFrequency() noexcept {
+    static const uint64_t freq = []() -> uint64_t {
+        LARGE_INTEGER f{};
+        return (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? uint64_t(f.QuadPart) : 0ULL;
+    }();
+    return freq;
+}
+
+uint64_t qpcTicksToMs(uint64_t ticks) noexcept {
+    const uint64_t freq = qpcFrequency();
+    if (!freq) return GetTickCount64();
+    const uint64_t sec = ticks / freq;
+    const uint64_t rem = ticks % freq;
+    return sec * 1000ULL + (rem * 1000ULL) / freq;
+}
+
+uint64_t nowMonotonicMs() noexcept {
+    LARGE_INTEGER now{};
+    if (qpcFrequency() && QueryPerformanceCounter(&now) && now.QuadPart > 0) {
+        return qpcTicksToMs(uint64_t(now.QuadPart));
+    }
+    return GetTickCount64();
+}
+
+uint64_t resolveEventTimeMs(LONGLONG rawTs, uint64_t nowMs) noexcept {
+    if (rawTs <= 0) return nowMs;
+    if (qpcFrequency() > 0) {
+        const uint64_t candidate = qpcTicksToMs(uint64_t(rawTs));
+        if (candidate + 60000ULL >= nowMs && candidate <= nowMs + 500ULL) {
+            return candidate;
+        }
+    }
+    // Fallback if Windows ever delivers converted 100ns UTC FILETIME instead of raw QPC ticks.
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t nowFt = (uint64_t(ft.dwHighDateTime) << 32) | uint64_t(ft.dwLowDateTime);
+    const uint64_t tsFt = uint64_t(rawTs);
+    if (tsFt <= nowFt + 5000000ULL && nowFt <= tsFt + 600000000ULL) {
+        if (tsFt >= nowFt) return nowMs;
+        const uint64_t ageMs = (nowFt - tsFt) / 10000ULL;
+        return (nowMs > ageMs) ? (nowMs - ageMs) : 0ULL;
+    }
+    return nowMs;
+}
+
+} // namespace
+
+void EtwBucketQueue::add(uint64_t eventTimeMs, const std::wstring& path, Bytes bytes) {
+    addBucket(eventTimeMs / kBucketMs, path, bytes);
+}
+
+void EtwBucketQueue::addBucket(uint64_t bucketIndex, const std::wstring& path, Bytes bytes) {
+    if (!bytes.total()) return;
+    if (buckets_.size() >= kMaxPendingBuckets && !buckets_.contains(bucketIndex)) {
+        // Bound memory when a mode is unpolled for an extended period while preserving 100% byte conservation.
+        auto first = buckets_.begin();
+        if (bucketIndex <= first->first) {
+            first->second[path] += bytes;
+            return;
+        }
+        auto second = std::next(first);
+        if (second != buckets_.end()) {
+            for (const auto& [app, amount] : first->second) {
+                second->second[app] += amount;
+            }
+            buckets_.erase(first);
+        }
+    }
+    buckets_[bucketIndex][path] += bytes;
+}
+
+Tally EtwBucketQueue::drain(uint64_t nowMs, double* spanSecondsOut) {
+    if (spanSecondsOut) *spanSecondsOut = 0.0;
+    const uint64_t cutoffMs = (nowMs > kGuardMs) ? (nowMs - kGuardMs) : 0ULL;
+    const uint64_t cutoffBucket = cutoffMs / kBucketMs;
+
+    Tally out;
+    auto it = buckets_.begin();
+    while (it != buckets_.end() && it->first < cutoffBucket) {
+        for (const auto& [app, amount] : it->second) {
+            if (amount.total()) out[app] += amount;
+        }
+        it = buckets_.erase(it);
+    }
+
+    if (hasCutoff_) {
+        if (cutoffBucket > lastCutoffBucket_) {
+            if (spanSecondsOut) {
+                *spanSecondsOut = double(cutoffBucket - lastCutoffBucket_) * (double(kBucketMs) / 1000.0);
+            }
+            lastCutoffBucket_ = cutoffBucket;
+        }
+    } else {
+        lastCutoffBucket_ = cutoffBucket;
+        hasCutoff_ = true;
+    }
+    return out;
+}
+
+void EtwBucketQueue::reset(uint64_t nowMs) {
+    buckets_.clear();
+    if (nowMs > 0) {
+        const uint64_t cutoffMs = (nowMs > kGuardMs) ? (nowMs - kGuardMs) : 0ULL;
+        lastCutoffBucket_ = cutoffMs / kBucketMs;
+        hasCutoff_ = true;
+    } else {
+        lastCutoffBucket_ = 0;
+        hasCutoff_ = false;
+    }
+}
+
+namespace {
+
+struct KernelEtwHub {
     std::wstring name = L"FlowScope-" + std::to_wstring(GetCurrentProcessId());
     TRACEHANDLE session{};
     TRACEHANDLE trace{INVALID_PROCESSTRACE_HANDLE};
     std::thread consumer;
     std::atomic<ULONG> stopped{0};
-    // Cumulative totals affect the coverage of the interval in which they change.
-    EtwLossCounts previousLoss;
+    std::atomic<bool> excludeLoopback{true};
+
+    std::atomic<uint64_t> proxyRulesVersion{0};
+    std::mutex rulesLock;
+    std::shared_ptr<const ProxyMatchRules> sharedRules;
 
     bool queryLoss(ULONG& events, ULONG& buffers) const {
         EtwProperties properties{};
@@ -779,62 +970,124 @@ struct Etw {
         buffers = properties.data.RealTimeBuffersLost;
         return true;
     }
-    std::atomic<bool> excludeLoopback{true};
 
     struct Cached {
         std::wstring path;
         ULONGLONG at{};
     };
+    struct LocalBucket {
+        uint64_t bucket{};
+        std::unordered_map<DWORD, Bytes> byPid;
+    };
     // Consumer-thread-only state (no mutex required on per-packet hot path).
     std::unordered_map<DWORD, Cached> cache;
-    std::unordered_map<DWORD, Bytes> localBytes;
+    std::vector<LocalBucket> localGlobalBuckets;
+    std::vector<LocalBucket> localProxyBuckets;
+    uint64_t localRulesVersion{0};
+    std::shared_ptr<const ProxyMatchRules> localRules;
     uint32_t localEvents{};
     ULONGLONG lastFlush{};
 
     std::mutex lock;
-    Tally bytes;
+    EtwBucketQueue globalQueue;
+    EtwBucketQueue proxyQueue;
 
-    explicit Etw(bool excludeLoopbackInitial)
-        : excludeLoopback(excludeLoopbackInitial), lastFlush(GetTickCount64()) {}
+    explicit KernelEtwHub(bool excludeLoopbackInitial)
+        : excludeLoopback(excludeLoopbackInitial), lastFlush(GetTickCount64()) {
+        const uint64_t nowMs = nowMonotonicMs();
+        globalQueue.reset(nowMs);
+        proxyQueue.reset(nowMs);
+    }
+
+    static std::unordered_map<DWORD, Bytes>& bucketMapFor(std::vector<LocalBucket>& list, uint64_t bucket) {
+        for (auto it = list.rbegin(); it != list.rend(); ++it) {
+            if (it->bucket == bucket) return it->byPid;
+        }
+        list.push_back(LocalBucket{bucket, {}});
+        return list.back().byPid;
+    }
+
+    static bool bucketsContainPid(const std::vector<LocalBucket>& list, DWORD pid) noexcept {
+        for (const auto& entry : list) {
+            if (entry.byPid.contains(pid)) return true;
+        }
+        return false;
+    }
+
+    void setProxyRules(std::shared_ptr<const ProxyMatchRules> rules) {
+        {
+            std::lock_guard guard(rulesLock);
+            sharedRules = std::move(rules);
+        }
+        proxyRulesVersion.fetch_add(1, std::memory_order_release);
+    }
+
+    void clearProxyRules() {
+        setProxyRules(nullptr);
+        resetProxy();
+    }
+
+    void resolvePidToCache(DWORD pid, ULONGLONG now) {
+        auto& item = cache[pid];
+        if (!item.at || now - item.at > kPidCacheTtlMs) {
+            item.path = process(pid).path;
+            item.at = now ? now : 1;
+            if (item.path.empty()) item.path = unknown;
+        }
+    }
 
     void flushLocal(ULONGLONG now) {
-        if (localBytes.empty()) {
+        if (localGlobalBuckets.empty() && localProxyBuckets.empty()) {
             localEvents = 0;
             lastFlush = now;
             return;
         }
         if (cache.size() >= 8192) cache.clear();
-        for (const auto& [pid, b] : localBytes) {
-            (void)b;
-            auto& item = cache[pid];
-            if (!item.at || now - item.at > kPidCacheTtlMs) {
-                item.path = process(pid).path;
-                item.at = now ? now : 1;
-                if (item.path.empty()) item.path = unknown;
+        for (const auto& lb : localGlobalBuckets) {
+            for (const auto& [pid, b] : lb.byPid) {
+                (void)b;
+                resolvePidToCache(pid, now);
+            }
+        }
+        for (const auto& lb : localProxyBuckets) {
+            for (const auto& [pid, b] : lb.byPid) {
+                (void)b;
+                resolvePidToCache(pid, now);
             }
         }
         {
             std::lock_guard guard(lock);
-            for (const auto& [pid, b] : localBytes) {
-                const auto it = cache.find(pid);
-                if (it != cache.end()) {
-                    bytes[it->second.path] += b;
+            for (const auto& lb : localGlobalBuckets) {
+                for (const auto& [pid, b] : lb.byPid) {
+                    const auto it = cache.find(pid);
+                    if (it != cache.end()) {
+                        globalQueue.addBucket(lb.bucket, it->second.path, b);
+                    }
+                }
+            }
+            for (const auto& lb : localProxyBuckets) {
+                for (const auto& [pid, b] : lb.byPid) {
+                    const auto it = cache.find(pid);
+                    if (it != cache.end() && !engine(it->second.path)) {
+                        proxyQueue.addBucket(lb.bucket, it->second.path, b);
+                    }
                 }
             }
         }
-        localBytes.clear();
+        localGlobalBuckets.clear();
+        localProxyBuckets.clear();
         localEvents = 0;
         lastFlush = now;
     }
 
     static ULONG WINAPI buffer(EVENT_TRACE_LOGFILEW* file) {
-        auto* self = static_cast<Etw*>(file->Context);
+        auto* self = static_cast<KernelEtwHub*>(file->Context);
         try { self->flushLocal(GetTickCount64()); } catch (...) {}
         return TRUE;
     }
 
     static void WINAPI event(EVENT_RECORD* event) {
-        auto* self = static_cast<Etw*>(event->UserContext);
+        auto* self = static_cast<KernelEtwHub*>(event->UserContext);
         const auto& header = event->EventHeader;
         const auto code = header.EventDescriptor.Opcode;
         const auto* raw = static_cast<const char*>(event->UserData);
@@ -847,7 +1100,9 @@ struct Etw {
                     DWORD pid{};
                     memcpy(&pid, raw + at, 4);
                     try {
-                        if (self->localBytes.contains(pid)) self->flushLocal(GetTickCount64());
+                        if (bucketsContainPid(self->localGlobalBuckets, pid) || bucketsContainPid(self->localProxyBuckets, pid)) {
+                            self->flushLocal(GetTickCount64());
+                        }
                         self->cache.erase(pid);
                     } catch (...) {}
                 }
@@ -857,24 +1112,60 @@ struct Etw {
         if (header.EventDescriptor.Version < 1 || event->UserDataLength < 8 ||
             (code != 10 && code != 11 && code != 26 && code != 27)) return;
 
-        if (self->excludeLoopback.load(std::memory_order_relaxed)) {
-            const auto* u = reinterpret_cast<const unsigned char*>(raw);
-            if ((code == 10 || code == 11) && event->UserDataLength >= 16) {
-                if (isIpv4LoopbackBytes(u + 8) && isIpv4LoopbackBytes(u + 12)) return;
-            } else if ((code == 26 || code == 27) && event->UserDataLength >= 40) {
-                if (isIpv6LoopbackBytes(u + 8) && isIpv6LoopbackBytes(u + 24)) return;
-            }
-        }
-
         DWORD pid{}, size{};
         memcpy(&pid, raw, 4);
         memcpy(&size, raw + 4, 4);
         if (!size) return;
 
+        const bool isV6 = (code == 26 || code == 27);
+        const bool isSend = (code == 10 || code == 26);
+        const auto* u = reinterpret_cast<const unsigned char*>(raw);
+
+        bool matchedProxy = false;
+        const uint64_t ver = self->proxyRulesVersion.load(std::memory_order_acquire);
+        if (ver != self->localRulesVersion) {
+            std::lock_guard guard(self->rulesLock);
+            self->localRules = self->sharedRules;
+            self->localRulesVersion = ver;
+        }
+        if (self->localRules && self->localRules->active && !self->localRules->isExcludedPid(pid)) {
+            if (!isV6 && event->UserDataLength >= 20) {
+                const uint16_t dport = readBe16(u + 16);
+                const uint16_t sport = readBe16(u + 18);
+                matchedProxy = self->localRules->matchesPacket(false, u + 8, u + 12, dport, sport);
+            } else if (isV6 && event->UserDataLength >= 44) {
+                const uint16_t dport = readBe16(u + 40);
+                const uint16_t sport = readBe16(u + 42);
+                matchedProxy = self->localRules->matchesPacket(true, u + 8, u + 24, dport, sport);
+            }
+        }
+
+        bool countGlobal = true;
+        if (self->excludeLoopback.load(std::memory_order_relaxed)) {
+            if (!isV6 && event->UserDataLength >= 16) {
+                if (isIpv4LoopbackBytes(u + 8) && isIpv4LoopbackBytes(u + 12)) countGlobal = false;
+            } else if (isV6 && event->UserDataLength >= 40) {
+                if (isIpv6LoopbackBytes(u + 8) && isIpv6LoopbackBytes(u + 24)) countGlobal = false;
+            }
+        }
+
+        if (!countGlobal && !matchedProxy) return;
+
+        const uint64_t nowMs = nowMonotonicMs();
+        const uint64_t eventMs = resolveEventTimeMs(header.TimeStamp.QuadPart, nowMs);
+        const uint64_t bucketIdx = eventMs / EtwBucketQueue::kBucketMs;
+
         try {
-            auto& acc = self->localBytes[pid];
-            if (code == 10 || code == 26) acc.up += size;
-            else acc.down += size;
+            if (countGlobal) {
+                auto& acc = bucketMapFor(self->localGlobalBuckets, bucketIdx)[pid];
+                if (isSend) acc.up += size;
+                else acc.down += size;
+            }
+            if (matchedProxy) {
+                auto& pacc = bucketMapFor(self->localProxyBuckets, bucketIdx)[pid];
+                if (isSend) pacc.up += size;
+                else pacc.down += size;
+            }
             ++self->localEvents;
             const ULONGLONG now = GetTickCount64();
             if (self->localEvents >= kEtwFlushEventThreshold || (now - self->lastFlush >= kEtwFlushIntervalMs)) {
@@ -893,9 +1184,9 @@ struct Etw {
             return false;
         }
         p.Wnode.ClientContext = 1;
-        p.BufferSize = 64;
+        p.BufferSize = 16;
         p.MinimumBuffers = 8;
-        p.MaximumBuffers = 64;
+        p.MaximumBuffers = 256;
         p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
         p.FlushTimer = 1;
         p.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_PROCESS;
@@ -903,7 +1194,8 @@ struct Etw {
         return true;
     }
 
-    bool init(std::wstring& errorOut) {
+    bool init(std::wstring& errorOut, bool* accessDeniedOut = nullptr) {
+        if (accessDeniedOut) *accessDeniedOut = false;
         ::cleanupOrphanEtwSessions();
 
         EtwProperties props{};
@@ -919,6 +1211,7 @@ struct Etw {
             code = StartTraceW(&session, name.c_str(), &props.data);
         }
         if (code != ERROR_SUCCESS) {
+            if (code == ERROR_ACCESS_DENIED && accessDeniedOut) *accessDeniedOut = true;
             errorOut = (code == ERROR_ACCESS_DENIED)
                 ? L"Windows 全机采集需要以管理员身份运行"
                 : L"Windows ETW 启动失败（StartTraceW：" + std::to_wstring(code) + L"）";
@@ -927,7 +1220,7 @@ struct Etw {
 
         EVENT_TRACE_LOGFILEW log{};
         log.LoggerName = name.data();
-        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
         log.Context = this;
         log.EventRecordCallback = event;
         log.BufferCallback = buffer;
@@ -937,6 +1230,13 @@ struct Etw {
             close();
             errorOut = L"Windows ETW 读取失败（OpenTraceW：" + std::to_wstring(error) + L"）";
             return false;
+        }
+
+        const uint64_t nowMs = nowMonotonicMs();
+        {
+            std::lock_guard guard(lock);
+            globalQueue.reset(nowMs);
+            proxyQueue.reset(nowMs);
         }
 
         const TRACEHANDLE consumerTrace = trace;
@@ -955,9 +1255,23 @@ struct Etw {
         return true;
     }
 
-    static std::unique_ptr<Etw> start(bool excludeLoopbackInitial, std::wstring& errorOut) {
-        auto instance = std::make_unique<Etw>(excludeLoopbackInitial);
-        if (!instance->init(errorOut)) return {};
+    static std::shared_ptr<KernelEtwHub> acquire(bool excludeLoopbackInitial, bool updateExcludeLoopback,
+                                                 std::wstring& errorOut, bool* accessDeniedOut = nullptr) {
+        static std::mutex hubMutex;
+        static std::weak_ptr<KernelEtwHub> activeHub;
+        if (accessDeniedOut) *accessDeniedOut = false;
+        std::lock_guard guard(hubMutex);
+        if (auto existing = activeHub.lock()) {
+            if (existing->stopped.load(std::memory_order_acquire) == 0) {
+                if (updateExcludeLoopback) {
+                    existing->excludeLoopback.store(excludeLoopbackInitial, std::memory_order_relaxed);
+                }
+                return existing;
+            }
+        }
+        auto instance = std::make_shared<KernelEtwHub>(excludeLoopbackInitial);
+        if (!instance->init(errorOut, accessDeniedOut)) return {};
+        activeHub = instance;
         return instance;
     }
 
@@ -976,15 +1290,367 @@ struct Etw {
         if (consumer.joinable()) consumer.join();
     }
 
-    ~Etw() { close(); }
+    ~KernelEtwHub() { close(); }
 
-    Tally take() {
+    Tally takeGlobal(double* spanSecondsOut = nullptr) {
+        const uint64_t nowMs = nowMonotonicMs();
         std::lock_guard guard(lock);
-        Tally out;
-        out.swap(bytes);
-        return out;
+        return globalQueue.drain(nowMs, spanSecondsOut);
+    }
+
+    Tally takeProxy(double* spanSecondsOut = nullptr) {
+        const uint64_t nowMs = nowMonotonicMs();
+        std::lock_guard guard(lock);
+        return proxyQueue.drain(nowMs, spanSecondsOut);
+    }
+
+    void resetGlobal() {
+        const uint64_t nowMs = nowMonotonicMs();
+        std::lock_guard guard(lock);
+        globalQueue.reset(nowMs);
+    }
+
+    void resetProxy() {
+        const uint64_t nowMs = nowMonotonicMs();
+        std::lock_guard guard(lock);
+        proxyQueue.reset(nowMs);
     }
 };
+
+struct ListeningSocket {
+    ProxyIpAddr ip;
+    uint16_t port{};
+    bool wildcard{};
+    DWORD pid{};
+};
+
+bool isZeroBytes(const unsigned char* data, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] != 0) return false;
+    }
+    return true;
+}
+
+std::vector<ListeningSocket> queryListeningTcpSockets() {
+    std::vector<ListeningSocket> out;
+    auto readTable = [&](auto query, auto convert) {
+        DWORD size = 0;
+        if (query(nullptr, &size) != ERROR_INSUFFICIENT_BUFFER) return;
+        for (int attempt = 0; attempt < 3 && size >= 4 && size <= 16 * 1024 * 1024; ++attempt) {
+            std::vector<std::byte> buf(size);
+            const DWORD st = query(buf.data(), &size);
+            if (st == ERROR_INSUFFICIENT_BUFFER) continue;
+            if (st != NO_ERROR) return;
+            DWORD count{};
+            std::memcpy(&count, buf.data(), sizeof(count));
+            convert(buf, count);
+            return;
+        }
+    };
+
+    readTable(
+        [](void* p, DWORD* s) { return GetExtendedTcpTable(p, s, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0); },
+        [&](const std::vector<std::byte>& buf, DWORD count) {
+            const size_t maxRows = (buf.size() - 4) / sizeof(MIB_TCPROW_OWNER_PID);
+            count = DWORD(std::min<size_t>(count, maxRows));
+            for (DWORD i = 0; i < count; ++i) {
+                MIB_TCPROW_OWNER_PID r{};
+                std::memcpy(&r, buf.data() + 4 + size_t(i) * sizeof(r), sizeof(r));
+                const uint16_t port = uint16_t(ntohs(USHORT(r.dwLocalPort)));
+                if (!r.dwOwningPid || !port) continue;
+                ListeningSocket ls{};
+                ls.ip.family = AF_INET;
+                std::memcpy(ls.ip.ip, &r.dwLocalAddr, 4);
+                ls.port = port;
+                ls.wildcard = isZeroBytes(ls.ip.ip, 4);
+                ls.pid = r.dwOwningPid;
+                out.push_back(ls);
+            }
+        });
+
+    readTable(
+        [](void* p, DWORD* s) { return GetExtendedTcpTable(p, s, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0); },
+        [&](const std::vector<std::byte>& buf, DWORD count) {
+            const size_t maxRows = (buf.size() - 4) / sizeof(MIB_TCP6ROW_OWNER_PID);
+            count = DWORD(std::min<size_t>(count, maxRows));
+            for (DWORD i = 0; i < count; ++i) {
+                MIB_TCP6ROW_OWNER_PID r{};
+                std::memcpy(&r, buf.data() + 4 + size_t(i) * sizeof(r), sizeof(r));
+                const uint16_t port = uint16_t(ntohs(USHORT(r.dwLocalPort)));
+                if (!r.dwOwningPid || !port) continue;
+                ListeningSocket ls{};
+                normalizePacketIp(true, r.ucLocalAddr, ls.ip.family, ls.ip.ip);
+                ls.port = port;
+                ls.wildcard = isZeroBytes(ls.ip.ip, ls.ip.family == AF_INET ? 4 : 16);
+                ls.pid = r.dwOwningPid;
+                out.push_back(ls);
+            }
+        });
+
+    return out;
+}
+
+void addUniqueIp(std::vector<ProxyIpAddr>& list, const ProxyIpAddr& addr) {
+    if (std::find(list.begin(), list.end(), addr) == list.end()) {
+        list.push_back(addr);
+    }
+}
+
+void addUniquePid(std::vector<uint32_t>& list, uint32_t pid) {
+    if (pid == 0) return;
+    if (std::find(list.begin(), list.end(), pid) == list.end()) {
+        list.push_back(pid);
+    }
+}
+
+void addUniqueEndpointRule(std::vector<ProxyEndpointRule>& list, const ProxyEndpointRule& rule) {
+    if (rule.port == 0) return;
+    for (const auto& existing : list) {
+        if (existing.port != rule.port) continue;
+        if (existing.family == rule.family && existing.wildcardLocal == rule.wildcardLocal) {
+            if (rule.family == 0 || rule.wildcardLocal) return;
+            if (std::memcmp(existing.ip, rule.ip, rule.family == AF_INET ? 4 : 16) == 0) return;
+        }
+    }
+    list.push_back(rule);
+}
+
+bool appendRulesForHostPort(std::wstring_view host, uint16_t port, std::vector<ProxyEndpointRule>& out) {
+    if (host.empty() || port == 0) return false;
+    std::wstring h(fsutil::trimWide(host));
+    if (h.size() >= 2 && h.front() == L'[' && h.back() == L']') {
+        h = h.substr(1, h.size() - 2);
+    }
+    const std::wstring lower = fsutil::asciiLower(h);
+    if (lower == L"localhost" || lower == L"localhost.") {
+        ProxyEndpointRule r{};
+        r.port = port;
+        r.family = 0; // matches both 127.x and ::1
+        addUniqueEndpointRule(out, r);
+        return true;
+    }
+    const std::string utf8 = fsutil::wideToUtf8(h);
+    if (utf8.empty()) return false;
+    IN_ADDR in4{};
+    if (InetPtonA(AF_INET, utf8.c_str(), &in4) == 1) {
+        ProxyEndpointRule r{};
+        r.port = port;
+        r.family = AF_INET;
+        std::memcpy(r.ip, &in4, 4);
+        r.wildcardLocal = isZeroBytes(r.ip, 4);
+        addUniqueEndpointRule(out, r);
+        return true;
+    }
+    IN6_ADDR in6{};
+    if (InetPtonA(AF_INET6, utf8.c_str(), &in6) == 1) {
+        ProxyEndpointRule r{};
+        r.port = port;
+        normalizePacketIp(true, reinterpret_cast<const unsigned char*>(&in6), r.family, r.ip);
+        r.wildcardLocal = isZeroBytes(r.ip, r.family == AF_INET ? 4 : 16);
+        addUniqueEndpointRule(out, r);
+        return true;
+    }
+    WsaGuard wsa;
+    if (!wsa.ok) return false;
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    AddrInfoGuard resolved;
+    if (getaddrinfo(utf8.c_str(), nullptr, &hints, &resolved.list) != 0 || !resolved.list) return false;
+    bool added = false;
+    for (addrinfo* ai = resolved.list; ai != nullptr; ai = ai->ai_next) {
+        ProxyEndpointRule r{};
+        r.port = port;
+        if (ai->ai_family == AF_INET) {
+            const auto* sa = reinterpret_cast<const sockaddr_in*>(ai->ai_addr);
+            r.family = AF_INET;
+            std::memcpy(r.ip, &sa->sin_addr, 4);
+            addUniqueEndpointRule(out, r);
+            added = true;
+        } else if (ai->ai_family == AF_INET6) {
+            const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(ai->ai_addr);
+            normalizePacketIp(true, reinterpret_cast<const unsigned char*>(&sa6->sin6_addr), r.family, r.ip);
+            addUniqueEndpointRule(out, r);
+            added = true;
+        }
+    }
+    return added;
+}
+
+void collectLocalAndTunIps(std::vector<ProxyIpAddr>& localIpsOut, std::vector<ProxyIpAddr>& tunIpsOut,
+                           std::vector<std::wstring>& tunNamesOut) {
+    ULONG bufSize = 16384;
+    std::vector<std::byte> buffer;
+    ULONG rc = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        buffer.resize(bufSize);
+        rc = GetAdaptersAddresses(AF_UNSPEC,
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &bufSize);
+        if (rc != ERROR_BUFFER_OVERFLOW) break;
+    }
+    if (rc != NO_ERROR) return;
+
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        const std::wstring_view friendly = a->FriendlyName ? std::wstring_view(a->FriendlyName) : std::wstring_view{};
+        const std::wstring_view desc = a->Description ? std::wstring_view(a->Description) : std::wstring_view{};
+        const bool isTun = ::isProxyTunAdapter(friendly, desc);
+        bool tunHasIp = false;
+
+        for (auto* u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (!u->Address.lpSockaddr) continue;
+            ProxyIpAddr addr{};
+            if (u->Address.lpSockaddr->sa_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                addr.family = AF_INET;
+                std::memcpy(addr.ip, &sin->sin_addr, 4);
+            } else if (u->Address.lpSockaddr->sa_family == AF_INET6) {
+                const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(u->Address.lpSockaddr);
+                normalizePacketIp(true, reinterpret_cast<const unsigned char*>(&sin6->sin6_addr), addr.family, addr.ip);
+            } else {
+                continue;
+            }
+            if (isNormalizedNonRoutablePeer(addr.family, addr.ip)) continue;
+            addUniqueIp(localIpsOut, addr);
+            if (isTun) {
+                addUniqueIp(tunIpsOut, addr);
+                tunHasIp = true;
+            }
+        }
+        if (isTun && tunHasIp) {
+            std::wstring label = !friendly.empty() ? std::wstring(friendly) : std::wstring(desc);
+            if (!label.empty() && std::find(tunNamesOut.begin(), tunNamesOut.end(), label) == tunNamesOut.end()) {
+                tunNamesOut.push_back(std::move(label));
+            }
+        }
+    }
+}
+
+std::wstring readRegSz(HKEY root, const wchar_t* subkey, const wchar_t* valueName) {
+    DWORD size = 0;
+    if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, nullptr, &size) != ERROR_SUCCESS || size < sizeof(wchar_t)) {
+        return {};
+    }
+    std::wstring out(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(root, subkey, valueName, RRF_RT_REG_SZ, nullptr, out.data(), &size) != ERROR_SUCCESS) {
+        return {};
+    }
+    while (!out.empty() && out.back() == L'\0') out.pop_back();
+    return out;
+}
+
+std::optional<ProxyTarget> parseHostPortStrict(std::wstring_view text) {
+    text = fsutil::trimWide(text);
+    if (text.empty()) return std::nullopt;
+    for (wchar_t c : text) {
+        if (c <= 0x20 || c == 0x7F || c == L'@' || c == L'/' || c == L'?' || c == L'#' || c == L'\\') {
+            return std::nullopt;
+        }
+    }
+    std::wstring_view hostPart;
+    std::wstring_view portPart;
+    if (text.front() == L'[') {
+        const size_t close = text.find(L']');
+        if (close == std::wstring_view::npos || close <= 1) return std::nullopt;
+        hostPart = text.substr(1, close - 1);
+        const auto tail = text.substr(close + 1);
+        if (tail.size() < 2 || tail.front() != L':') return std::nullopt;
+        portPart = tail.substr(1);
+    } else {
+        const size_t colon = text.find(L':');
+        if (colon == std::wstring_view::npos || colon == 0) return std::nullopt;
+        if (text.find(L':', colon + 1) != std::wstring_view::npos) return std::nullopt;
+        hostPart = text.substr(0, colon);
+        portPart = text.substr(colon + 1);
+    }
+    if (hostPart.empty() || portPart.empty() || portPart.size() > 5) return std::nullopt;
+    unsigned port = 0;
+    for (wchar_t c : portPart) {
+        if (c < L'0' || c > L'9') return std::nullopt;
+        port = port * 10 + unsigned(c - L'0');
+    }
+    if (port == 0 || port > 65535) return std::nullopt;
+    return ProxyTarget{std::wstring(hostPart), uint16_t(port)};
+}
+
+std::wstring formatHostPort(const ProxyTarget& t) {
+    if (t.host.find(L':') != std::wstring::npos) {
+        return L"[" + t.host + L"]:" + std::to_wstring(t.port);
+    }
+    return t.host + L":" + std::to_wstring(t.port);
+}
+
+std::wstring exeDisplayStem(const std::wstring& path) {
+    auto name = appName(path);
+    if (name.size() > 4 && fsutil::asciiLower(std::wstring_view(name).substr(name.size() - 4)) == L".exe") {
+        name.resize(name.size() - 4);
+    }
+    return name;
+}
+
+std::wstring friendlyProxyDisplayName(const std::wstring& path) {
+    const std::wstring stem = exeDisplayStem(path);
+    const std::wstring low = fsutil::asciiLower(stem);
+    if (low == L"flclashcore" || low == L"flclash") return L"FlClash";
+    if (low == L"verge-mihomo" || low == L"verge-mihomo-alpha" || low == L"clash-verge" || low == L"clash-verge-rev")
+        return L"Clash Verge";
+    if (low == L"mihomo-party" || low == L"clash-party") return L"Mihomo Party";
+    if (low == L"clash-nyanpasu") return L"Clash Nyanpasu";
+    if (low == L"mihomo" || low == L"mihomo-alpha") return L"Mihomo";
+    if (low == L"clash" || low == L"clash-meta" || low == L"clash-meta-alpha" ||
+        low == L"clash-win64" || low == L"clash-win32" || low == L"clash-for-windows") return L"Clash";
+    if (low == L"clash-rs") return L"Clash RS";
+    if (low == L"sing-box" || low == L"sing-box-core") return L"sing-box";
+    if (low == L"xray") return L"Xray";
+    if (low == L"v2ray" || low == L"v2rayn") return L"V2Ray";
+    if (low == L"nekobox_core" || low == L"nekobox") return L"NekoBox";
+    if (low == L"nekoray_core" || low == L"nekoray") return L"NekoRay";
+    if (low == L"hiddifycli" || low == L"hiddify-core" || low == L"hiddify") return L"Hiddify";
+    if (low == L"hysteria" || low == L"hysteria2") return L"Hysteria";
+    if (low == L"ss-local" || low == L"sslocal" || low == L"shadowsocks") return L"Shadowsocks";
+    if (low == L"shadowsocksr") return L"ShadowsocksR";
+    if (low == L"trojan" || low == L"trojan-go") return L"Trojan";
+    if (low == L"privoxy") return L"Privoxy";
+    if (low == L"gost") return L"GOST";
+    return stem;
+}
+
+bool listenerMatchesTarget(const ListeningSocket& ls, const ProxyTarget& t,
+                           const std::vector<ProxyIpAddr>& localIps) {
+    if (ls.port != t.port) return false;
+    if (fsutil::isLoopbackHost(t.host)) {
+        return ls.wildcard || isNormalizedLoopback(ls.ip.family, ls.ip.ip);
+    }
+    const std::string utf8 = fsutil::wideToUtf8(t.host);
+    IN_ADDR in4{};
+    if (InetPtonA(AF_INET, utf8.c_str(), &in4) == 1) {
+        ProxyIpAddr targetIp{AF_INET, {}};
+        std::memcpy(targetIp.ip, &in4, 4);
+        if (ls.wildcard) {
+            return isNormalizedLoopback(AF_INET, targetIp.ip) ||
+                   std::find(localIps.begin(), localIps.end(), targetIp) != localIps.end();
+        }
+        return ls.ip == targetIp;
+    }
+    IN6_ADDR in6{};
+    if (InetPtonA(AF_INET6, utf8.c_str(), &in6) == 1) {
+        ProxyIpAddr targetIp{};
+        normalizePacketIp(true, reinterpret_cast<const unsigned char*>(&in6), targetIp.family, targetIp.ip);
+        if (ls.wildcard) {
+            return isNormalizedLoopback(targetIp.family, targetIp.ip) ||
+                   std::find(localIps.begin(), localIps.end(), targetIp) != localIps.end();
+        }
+        return ls.ip == targetIp;
+    }
+    return false;
+}
+
+bool isCommonClashApiPort(uint16_t port) noexcept {
+    static constexpr std::array<uint16_t, 6> kPorts{9090, 9097, 9091, 9099, 59090, 19090};
+    return std::find(kPorts.begin(), kPorts.end(), port) != kPorts.end();
+}
 
 } // namespace
 
@@ -1001,6 +1667,7 @@ std::optional<Snapshot> parseMihomoSnapshotJson(const std::string& body, std::ws
     }
     Snapshot sample{{jsonNumber(json, "uploadTotal"), jsonNumber(json, "downloadTotal")}, {}};
     const auto& links = field(json, "connections");
+    if (!links.is_array()) sample.basis = Basis::destination;
     if (links.is_array()) {
         sample.links.reserve(links.size());
         for (const auto& item : links) {
@@ -1017,8 +1684,10 @@ std::optional<Snapshot> parseMihomoSnapshotJson(const std::string& body, std::ws
                 for (const auto& entry : chainsField) {
                     if (entry.is_string()) chains.push_back(entry.get<std::string>());
                 }
+                if (chains.empty()) sample.basis = Basis::destination;
                 external = proxiedChain(chains);
             } else {
+                sample.basis = Basis::destination;
                 external = externalDestination(destination, jsonText(m, "host"));
             }
             sample.links.push_back({
@@ -1250,27 +1919,425 @@ void cleanupOrphanEtwSessions() {
     }
 }
 
+bool ProxyMatchRules::isExcludedPid(uint32_t pid) const noexcept {
+    if (pid == 0) return false;
+    for (uint32_t ex : excludedPids) {
+        if (ex == pid) return true;
+    }
+    return false;
+}
+
+bool ProxyMatchRules::matchesPacket(bool ipv6, const unsigned char* daddr, const unsigned char* saddr,
+                                    uint16_t dport, uint16_t sport) const noexcept {
+    if (!active || !daddr || !saddr) return false;
+    // Most packets are not directed at a proxy. Reject unmatched ports before IP normalization.
+    if (tunIps.empty() && std::none_of(endpoints.begin(),endpoints.end(),[&](const auto& ep){
+        return ep.port==dport || ep.port==sport;
+    })) return false;
+    uint8_t dFam = 0, sFam = 0;
+    unsigned char dIp[16]{}, sIp[16]{};
+    normalizePacketIp(ipv6, daddr, dFam, dIp);
+    normalizePacketIp(ipv6, saddr, sFam, sIp);
+
+    auto isLocalHostIp = [&](uint8_t fam, const unsigned char* ip) noexcept -> bool {
+        if (isNormalizedLoopback(fam, ip)) return true;
+        for (const auto& local : localMachineIps) {
+            if (sameNormalizedIp(fam, ip, local.family, local.ip)) return true;
+        }
+        return false;
+    };
+
+    auto matchesEndpoint = [&](uint8_t fam, const unsigned char* ip, uint16_t port) noexcept -> bool {
+        if (port == 0) return false;
+        for (const auto& ep : endpoints) {
+            if (ep.port != port) continue;
+            if (ep.family == 0) {
+                if (isNormalizedLoopback(fam, ip)) return true;
+            } else if (ep.wildcardLocal) {
+                if (ep.family == AF_INET6) {
+                    // Dual-stack wildcard listener (::) can serve both IPv6 and IPv4 local targets.
+                    if (isLocalHostIp(fam, ip)) return true;
+                } else if (ep.family == fam && isLocalHostIp(fam, ip)) {
+                    return true;
+                }
+            } else if (sameNormalizedIp(fam, ip, ep.family, ep.ip)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (matchesEndpoint(dFam, dIp, dport) || matchesEndpoint(sFam, sIp, sport)) {
+        return true;
+    }
+
+    if (!tunIps.empty()) {
+        for (const auto& tun : tunIps) {
+            if (sameNormalizedIp(sFam, sIp, tun.family, tun.ip)) {
+                return !isNormalizedNonRoutablePeer(dFam, dIp);
+            }
+            if (sameNormalizedIp(dFam, dIp, tun.family, tun.ip)) {
+                return !isNormalizedNonRoutablePeer(sFam, sIp);
+            }
+        }
+    }
+    return false;
+}
+
+std::optional<ProxyTarget> parseProxyTargetEndpoint(std::wstring_view raw) {
+    raw = fsutil::trimWide(raw);
+    if (raw.empty()) return std::nullopt;
+    const std::wstring lower = fsutil::asciiLower(raw);
+    if (lower.starts_with(L"\\\\.\\pipe\\")) return std::nullopt;
+
+    std::wstring_view body = raw;
+    const size_t schemePos = lower.find(L"://");
+    if (schemePos != std::wstring::npos) {
+        const std::wstring_view scheme = std::wstring_view(lower).substr(0, schemePos);
+        if (scheme != L"proxy" && scheme != L"socks" && scheme != L"socks5" && scheme != L"socks4") {
+            return std::nullopt;
+        }
+        body = raw.substr(schemePos + 3);
+        while (!body.empty() && body.back() == L'/') body.remove_suffix(1);
+    }
+    return parseHostPortStrict(body);
+}
+
+std::vector<ProxyTarget> parseWindowsProxyServerString(std::wstring_view raw) {
+    std::vector<ProxyTarget> out;
+    raw = fsutil::trimWide(raw);
+    if (raw.empty()) return out;
+
+    size_t pos = 0;
+    while (pos <= raw.size()) {
+        size_t end = raw.find_first_of(L"; \t\r\n", pos);
+        if (end == std::wstring_view::npos) end = raw.size();
+        std::wstring_view token = fsutil::trimWide(raw.substr(pos, end - pos));
+        pos = (end == raw.size()) ? (raw.size() + 1) : (end + 1);
+        if (token.empty()) continue;
+
+        const size_t eq = token.find(L'=');
+        if (eq != std::wstring_view::npos) {
+            token = fsutil::trimWide(token.substr(eq + 1));
+        }
+        const std::wstring low = fsutil::asciiLower(token);
+        const size_t schemePos = low.find(L"://");
+        if (schemePos != std::wstring::npos) {
+            const std::wstring_view scheme = std::wstring_view(low).substr(0, schemePos);
+            if (scheme == L"http" || scheme == L"https" || scheme == L"socks" ||
+                scheme == L"socks4" || scheme == L"socks5" || scheme == L"proxy") {
+                token = token.substr(schemePos + 3);
+            } else {
+                continue;
+            }
+        }
+        const size_t slash = token.find_first_of(L"/?#");
+        if (slash != std::wstring_view::npos) {
+            token = token.substr(0, slash);
+        }
+        if (auto parsed = parseHostPortStrict(token)) {
+            const std::wstring hostLow = fsutil::asciiLower(parsed->host);
+            const bool dup = std::any_of(out.begin(), out.end(), [&](const ProxyTarget& existing) {
+                return existing.port == parsed->port && fsutil::asciiLower(existing.host) == hostLow;
+            });
+            if (!dup) out.push_back(std::move(*parsed));
+        }
+    }
+    return out;
+}
+
+bool isProxyPipeCandidateName(std::wstring_view pipeName) {
+    pipeName = fsutil::trimWide(pipeName);
+    if (pipeName.empty()) return false;
+    std::wstring low = fsutil::asciiLower(pipeName);
+    if (low.starts_with(L"\\\\.\\pipe\\")) {
+        low.erase(0, 9);
+    }
+    if (low.empty()) return false;
+    if (low == L"clash-verge-service" ||
+        low.ends_with(L"-service") || low.ends_with(L"_service") ||
+        low.ends_with(L"-helper") || low.ends_with(L"_helper")) {
+        return false;
+    }
+    return low.starts_with(L"verge-mihomo-") ||
+           low.starts_with(L"mihomo-") ||
+           low.starts_with(L"clash-nyanpasu") ||
+           low.starts_with(L"nyanpasu-") ||
+           low.starts_with(L"clash-party") ||
+           low.starts_with(L"clash-");
+}
+
+bool isProxyTunAdapter(std::wstring_view friendlyName, std::wstring_view description) {
+    const std::wstring name = fsutil::asciiLower(fsutil::trimWide(friendlyName));
+    const std::wstring desc = fsutil::asciiLower(fsutil::trimWide(description));
+    if (name.empty() && desc.empty()) return false;
+
+    auto containsAny = [](std::wstring_view text, const auto& needles) {
+        for (std::wstring_view n : needles) {
+            if (text.find(n) != std::wstring_view::npos) return true;
+        }
+        return false;
+    };
+
+    static constexpr std::array<std::wstring_view, 17> kExcludedKeywords{
+        L"vmware", L"vmnet", L"virtualbox", L"vbox", L"hyper-v", L"vethernet",
+        L"wsl", L"docker", L"bluetooth", L"npcap", L"loopback", L"teredo",
+        L"isatap", L"6to4", L"kernel debug", L"wan miniport", L"ras async",
+    };
+    if (containsAny(name, kExcludedKeywords) || containsAny(desc, kExcludedKeywords)) {
+        return false;
+    }
+
+    static constexpr std::array<std::wstring_view, 14> kTunDescKeywords{
+        L"wintun", L"wireguard", L"tap-windows", L"openvpn", L"sing-tun",
+        L"sing-box", L"mihomo", L"flclash", L"clash", L"nekobox",
+        L"hiddify", L"tailscale", L"tun2socks", L"tun adapter",
+    };
+    if (containsAny(desc, kTunDescKeywords)) return true;
+
+    static constexpr std::array<std::wstring_view, 11> kTunNameKeywords{
+        L"flclash", L"mihomo", L"clash", L"sing-box", L"sing-tun",
+        L"nekobox", L"hiddify", L"wintun", L"wireguard", L"utun", L"tun2socks",
+    };
+    if (containsAny(name, kTunNameKeywords)) return true;
+    if (name == L"meta" || name == L"tun" ||
+        (name.size() >= 4 && name.starts_with(L"tun") && name[3] >= L'0' && name[3] <= L'9') ||
+        (name.size() >= 3 && name.starts_with(L"wg") && name[2] >= L'0' && name[2] <= L'9')) {
+        return true;
+    }
+    return false;
+}
+
+namespace {
+
+ProxyEnvironmentSummary inspectProxyEnvironmentInternal(std::vector<HttpEndpoint>* clashHttpCandidatesOut) {
+    if (clashHttpCandidatesOut) clashHttpCandidatesOut->clear();
+    ProxyEnvironmentSummary env{};
+    addUniquePid(env.rules.excludedPids, GetCurrentProcessId());
+
+    std::vector<std::wstring> tunNames;
+    collectLocalAndTunIps(env.rules.localMachineIps, env.rules.tunIps, tunNames);
+    env.hasTun = !env.rules.tunIps.empty();
+
+    constexpr wchar_t kInternetSettings[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    DWORD proxyEnable = 0;
+    DWORD proxyEnableSize = sizeof(proxyEnable);
+    std::vector<ProxyTarget> sysProxies;
+    if (RegGetValueW(HKEY_CURRENT_USER, kInternetSettings, L"ProxyEnable", RRF_RT_REG_DWORD,
+                     nullptr, &proxyEnable, &proxyEnableSize) == ERROR_SUCCESS && proxyEnable != 0) {
+        sysProxies = parseWindowsProxyServerString(readRegSz(HKEY_CURRENT_USER, kInternetSettings, L"ProxyServer"));
+    }
+    env.hasSystemProxy = !sysProxies.empty();
+
+    std::optional<ProxyTarget> pacLocalHint;
+    if (const std::wstring pacUrl = readRegSz(HKEY_CURRENT_USER, kInternetSettings, L"AutoConfigURL"); !pacUrl.empty()) {
+        if (auto ep = parseHttpEndpoint(pacUrl)) {
+            const std::wstring hostW = fsutil::utf8ToWide(ep->host);
+            if (fsutil::isLoopbackHost(hostW)) {
+                unsigned portNum = 0;
+                auto res = std::from_chars(ep->port.data(), ep->port.data() + ep->port.size(), portNum);
+                if (res.ec == std::errc{} && portNum > 0 && portNum <= 65535) {
+                    pacLocalHint = ProxyTarget{hostW, uint16_t(portNum)};
+                }
+            }
+        }
+    }
+
+    const auto listeners = queryListeningTcpSockets();
+    std::unordered_map<DWORD, std::wstring> pidPaths;
+    auto pathForPid = [&](DWORD pid) -> const std::wstring& {
+        auto it = pidPaths.find(pid);
+        if (it == pidPaths.end()) {
+            it = pidPaths.emplace(pid, process(pid).path).first;
+        }
+        return it->second;
+    };
+
+    std::unordered_set<DWORD> proxyOwnerPids;
+    std::wstring primaryCoreName;
+    std::wstring primaryEndpointText;
+    std::unordered_set<uint16_t> sysProxyPorts;
+
+    for (const auto& sp : sysProxies) {
+        sysProxyPorts.insert(sp.port);
+        if (primaryEndpointText.empty()) primaryEndpointText = formatHostPort(sp);
+        appendRulesForHostPort(sp.host, sp.port, env.rules.endpoints);
+        for (const auto& ls : listeners) {
+            if (!listenerMatchesTarget(ls, sp, env.rules.localMachineIps)) continue;
+            if (ls.pid == GetCurrentProcessId() || ls.pid == 4) continue;
+            proxyOwnerPids.insert(ls.pid);
+            addUniquePid(env.rules.excludedPids, ls.pid);
+            const auto& path = pathForPid(ls.pid);
+            if (!path.empty() && primaryCoreName.empty()) {
+                primaryCoreName = friendlyProxyDisplayName(path);
+            }
+        }
+    }
+
+    if (pacLocalHint) {
+        for (const auto& ls : listeners) {
+            if (!listenerMatchesTarget(ls, *pacLocalHint, env.rules.localMachineIps)) continue;
+            if (ls.pid == GetCurrentProcessId() || ls.pid == 4) continue;
+            proxyOwnerPids.insert(ls.pid);
+            addUniquePid(env.rules.excludedPids, ls.pid);
+            const auto& path = pathForPid(ls.pid);
+            if (!path.empty() && primaryCoreName.empty()) {
+                primaryCoreName = friendlyProxyDisplayName(path);
+            }
+        }
+    }
+
+    for (const auto& ls : listeners) {
+        if (ls.pid == GetCurrentProcessId() || ls.pid == 4) continue;
+        const auto& path = pathForPid(ls.pid);
+        const bool knownCore = !path.empty() && isProxyCoreProcess(path);
+        const bool isOwner = proxyOwnerPids.contains(ls.pid);
+        if (!knownCore && !isOwner) {
+            if (!path.empty() && engine(path)) addUniquePid(env.rules.excludedPids, ls.pid);
+            continue;
+        }
+        env.hasProxyCore = true;
+        addUniquePid(env.rules.excludedPids, ls.pid);
+        if (primaryCoreName.empty() && !path.empty()) {
+            primaryCoreName = friendlyProxyDisplayName(path);
+        }
+
+        const bool isLoop = ls.wildcard || isNormalizedLoopback(ls.ip.family, ls.ip.ip);
+        if (clashHttpCandidatesOut && isLoop && isCommonClashApiPort(ls.port) && !sysProxyPorts.contains(ls.port)) {
+            const std::string host = (ls.ip.family == AF_INET6 && !ls.wildcard) ? "::1" : "127.0.0.1";
+            const std::string portStr = std::to_string(ls.port);
+            const std::string hostHeader = (host == "::1") ? ("[::1]:" + portStr) : (host + ":" + portStr);
+            const bool dup = std::any_of(clashHttpCandidatesOut->begin(), clashHttpCandidatesOut->end(),
+                [&](const HttpEndpoint& ep) { return ep.host == host && ep.port == portStr; });
+            if (!dup) clashHttpCandidatesOut->push_back(HttpEndpoint{host, portStr, hostHeader, "/connections"});
+            continue;
+        }
+
+        if (ls.port == 53) continue; // Skip local DNS listeners when auto-matching proxy data ports.
+        ProxyEndpointRule r{};
+        r.port = ls.port;
+        r.family = ls.ip.family;
+        r.wildcardLocal = ls.wildcard;
+        std::memcpy(r.ip, ls.ip.ip, sizeof(r.ip));
+        addUniqueEndpointRule(env.rules.endpoints, r);
+
+        if (primaryEndpointText.empty()) {
+            if (ls.wildcard) {
+                primaryEndpointText = L"127.0.0.1:" + std::to_wstring(ls.port);
+            } else {
+                char ipBuf[INET6_ADDRSTRLEN]{};
+                if (InetNtopA(ls.ip.family, ls.ip.ip, ipBuf, sizeof(ipBuf))) {
+                    const std::wstring ipW = fsutil::utf8ToWide(ipBuf);
+                    primaryEndpointText = (ls.ip.family == AF_INET6)
+                        ? (L"[" + ipW + L"]:" + std::to_wstring(ls.port))
+                        : (ipW + L":" + std::to_wstring(ls.port));
+                }
+            }
+        }
+    }
+
+    env.rules.active = !env.rules.endpoints.empty() || !env.rules.tunIps.empty();
+
+    if (!primaryCoreName.empty()) {
+        env.label = primaryCoreName;
+    } else if (!primaryEndpointText.empty()) {
+        env.label = primaryEndpointText;
+    } else if (env.hasTun) {
+        env.label = tunNames.empty() ? L"TUN" : tunNames.front();
+    }
+    return env;
+}
+
+ProxyMatchRules buildManualTargetRules(const ProxyTarget& target) {
+    ProxyMatchRules rules{};
+    addUniquePid(rules.excludedPids, GetCurrentProcessId());
+    std::vector<ProxyIpAddr> unusedTunIps;
+    std::vector<std::wstring> unusedTunNames;
+    collectLocalAndTunIps(rules.localMachineIps, unusedTunIps, unusedTunNames);
+    if (!appendRulesForHostPort(target.host, target.port, rules.endpoints)) {
+        return rules;
+    }
+    const auto listeners = queryListeningTcpSockets();
+    for (const auto& ls : listeners) {
+        if (listenerMatchesTarget(ls, target, rules.localMachineIps) && ls.pid != 4) {
+            addUniquePid(rules.excludedPids, ls.pid);
+        }
+    }
+    rules.active = !rules.endpoints.empty();
+    return rules;
+}
+
+} // namespace
+
+ProxyEnvironmentSummary inspectLocalProxyEnvironment() {
+    return inspectProxyEnvironmentInternal(nullptr);
+}
+
 struct Collector::Impl {
     bool global{};
     CollectorOptions options{};
     std::wstring pipe;
+    std::optional<HttpEndpoint> discoveredHttpApi;
+    std::wstring discoveredApiLabel;
+    ULONGLONG lastApiProbeAt{};
+    ULONGLONG lastEnvScanAt{};
+    bool lastApiProbeSaw401{};
+    ProxyEnvironmentSummary cachedEnv{};
+    std::vector<HttpEndpoint> cachedHttpCandidates;
     Counter counter;
     std::unordered_map<DWORD, CachedIdentity> pidCache;
-    std::unique_ptr<Etw> etw;
+    std::shared_ptr<KernelEtwHub> etw;
+    EtwLossCounts etwLoss;
+    bool ownsProxyEtwRules{};
+
+    ULONGLONG idleDelay{kEnvRefreshMs};
+    unsigned timeouts{};
+    void observeError(std::wstring_view text) {
+        if (text.find(L"超时")!=std::wstring_view::npos) ++timeouts;
+    }
+    Tick apiTick(const Snapshot& snapshot,const std::wstring& label) {
+        Owners owners{pidCache};
+        Bytes external;
+        auto bytes = counter.update(snapshot,[&](const Link& l){return owners.resolve(l);},&external);
+        idleDelay=kEnvRefreshMs;
+        return {std::move(bytes),label,true,external,true,0,snapshot.basis,timeouts};
+    }
+    void clearProxyEtwState() {
+        if (ownsProxyEtwRules && etw) {
+            etw->clearProxyRules();
+        }
+        ownsProxyEtwRules = false;
+        etwLoss = {};
+        if (!global) etw.reset();
+    }
+
+    ~Impl() {
+        if (!global && ownsProxyEtwRules && etw) {
+            etw->clearProxyRules();
+        }
+    }
 };
 
 Collector::Collector(bool global, CollectorOptions options)
-    : p_(new Impl{global, std::move(options), {}, {}, {}, {}}) {}
+    : p_(new Impl{global, std::move(options), {}, std::nullopt, {}, 0, 0, false, {}, {}, {}, {}, {}, {}, false}) {}
 
 Collector::~Collector() { delete p_; }
 
 void Collector::updateOptions(const CollectorOptions& options) {
-    if (options.clash.endpoint != p_->options.clash.endpoint) {
+    if (options.clash.endpoint != p_->options.clash.endpoint ||
+        options.clash.secret != p_->options.clash.secret) {
         p_->pipe.clear();
+        p_->discoveredHttpApi.reset();
+        p_->discoveredApiLabel.clear();
+        p_->lastApiProbeAt = 0;
+        p_->lastEnvScanAt = 0;
+        p_->idleDelay = kEnvRefreshMs;
+        p_->lastApiProbeSaw401 = false;
         p_->counter = {};
+        if (!p_->global) p_->clearProxyEtwState();
     }
     p_->options = options;
-    if (p_->etw) {
+    if (p_->global && p_->etw) {
         p_->etw->excludeLoopback.store(p_->options.excludeLoopback, std::memory_order_relaxed);
     }
 }
@@ -1278,39 +2345,213 @@ void Collector::updateOptions(const CollectorOptions& options) {
 Tick Collector::poll() {
     try {
         if (!p_->global) {
-            bool usedHttp = false;
-            auto res = readProxy(p_->options.clash, p_->pipe, usedHttp);
-            if (!res) {
-                reset();
-                return {{}, std::move(res.error), false, {}};
+            const std::wstring_view endpoint = fsutil::trimWide(p_->options.clash.endpoint);
+
+            // 1. Explicit manual configuration
+            if (!endpoint.empty()) {
+                if (auto target = parseProxyTargetEndpoint(endpoint)) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (!p_->ownsProxyEtwRules || now - p_->lastEnvScanAt >= kEnvRefreshMs) {
+                        p_->lastEnvScanAt = now;
+                        auto rules = std::make_shared<ProxyMatchRules>(buildManualTargetRules(*target));
+                        if (!rules->active) {
+                            p_->clearProxyEtwState();
+                            return {{}, L"无法解析代理地址：" + formatHostPort(*target), false, {}};
+                        }
+                        if (!p_->etw) {
+                            std::wstring err;
+                            bool denied = false;
+                            p_->etw = KernelEtwHub::acquire(p_->options.excludeLoopback, false, err, &denied);
+                            if (!p_->etw) {
+                                return {{}, denied
+                                    ? (L"匹配 " + formatHostPort(*target) + L" 需要以管理员身份运行")
+                                    : std::move(err), false, {}};
+                            }
+                            p_->etwLoss = {};
+                            p_->etw->resetProxy();
+                        }
+                        p_->etw->setProxyRules(std::move(rules));
+                        p_->ownsProxyEtwRules = true;
+                    }
+                    if (const ULONG stopped = p_->etw->stopped.load(std::memory_order_acquire)) {
+                        p_->clearProxyEtwState();
+                        return {{}, L"代理采集会话已停止：" + std::to_wstring(stopped), false, {}};
+                    }
+                    double spanSec = 0.0;
+                    Tally bytes = p_->etw->takeProxy(&spanSec);
+                    ULONG events{}, buffers{};
+                    const bool known = p_->etw->queryLoss(events, buffers);
+                    const bool complete = known && p_->etwLoss.observe(events, buffers);
+                    Bytes totalProxied{};
+                    for (const auto& [k, v] : bytes) totalProxied += v;
+                    std::wstring status = formatHostPort(*target);
+                    if (known && (events || buffers)) {
+                        status += L"（ETW 丢失 " + std::to_wstring(events) + L"）";
+                    }
+                    return {std::move(bytes), std::move(status), true, totalProxied, complete, spanSec, Basis::port};
+                }
+
+                // Explicit Clash/Mihomo pipe or HTTP API (or invalid scheme error)
+                p_->clearProxyEtwState();
+                std::wstring apiLabel;
+                auto res = readExplicitClashApi(endpoint, p_->options.clash.secret, apiLabel);
+                if (!res) {
+                    p_->observeError(res.error);
+                    p_->counter = {};
+                    p_->pidCache.clear();
+                    return {{}, std::move(res.error), false, {},false,0,Basis::none,p_->timeouts};
+                }
+                return p_->apiTick(*res.value, std::move(apiLabel));
             }
-            Owners owners{p_->pidCache};
-            Bytes external;
-            auto bytes = p_->counter.update(*res.value, [&](const Link& l) { return owners.resolve(l); }, &external);
-            return {std::move(bytes), usedHttp ? L"Clash API · 代理连接" : L"Clash Verge · 代理连接", true, external};
+
+            // 2. Auto mode: try active Clash/Mihomo API first (zero-elevation compatible), then universal ETW proxy matching
+            if (!p_->pipe.empty()) {
+                auto raw = readFromPipe(p_->pipe, p_->options.clash.secret);
+                if (!raw) p_->observeError(raw.error);
+                if (raw) {
+                    auto snap = parseProxyHttpResponse(*raw.value);
+                    if (snap) {
+                        return p_->apiTick(*snap.value, p_->discoveredApiLabel);
+                    }
+                }
+                p_->pipe.clear();
+                p_->discoveredApiLabel.clear();
+                p_->counter = {};
+            } else if (p_->discoveredHttpApi) {
+                auto raw = readFromTcp(*p_->discoveredHttpApi, p_->options.clash.secret);
+                if (!raw) p_->observeError(raw.error);
+                if (raw) {
+                    auto snap = parseProxyHttpResponse(*raw.value);
+                    if (snap) {
+                        return p_->apiTick(*snap.value, p_->discoveredApiLabel);
+                    }
+                }
+                p_->discoveredHttpApi.reset();
+                p_->discoveredApiLabel.clear();
+                p_->counter = {};
+            }
+
+            const ULONGLONG now = GetTickCount64();
+            bool envRefreshed = false;
+            if (p_->lastEnvScanAt == 0 || now - p_->lastEnvScanAt >= p_->idleDelay) {
+                p_->lastEnvScanAt = now;
+                p_->cachedEnv = inspectProxyEnvironmentInternal(&p_->cachedHttpCandidates);
+                p_->idleDelay = p_->cachedEnv.rules.active || !p_->cachedHttpCandidates.empty()
+                    ? kEnvRefreshMs : std::min<ULONGLONG>(30000,p_->idleDelay*2);
+                envRefreshed = true;
+            }
+
+            // Probe Clash/Mihomo API pipes and local proxy-owned Clash HTTP API ports periodically
+            if (p_->lastApiProbeAt == 0 || now - p_->lastApiProbeAt >= std::max(p_->idleDelay,kApiReprobeMs) || (envRefreshed && !p_->cachedHttpCandidates.empty() && now-p_->lastApiProbeAt>=kApiReprobeMs)) {
+                p_->lastApiProbeAt = now;
+                p_->lastApiProbeSaw401 = false;
+
+                for (const auto& candidatePipe : discoverCandidatePipes()) {
+                    auto raw = readFromPipe(candidatePipe, p_->options.clash.secret, nullptr, kProbeTimeoutMs);
+                    if (!raw) { p_->observeError(raw.error); continue; }
+                    int httpStatus = 0;
+                    auto snap = parseProxyHttpResponse(*raw.value, &httpStatus);
+                    if (snap) {
+                        p_->clearProxyEtwState();
+                        p_->pipe = candidatePipe;
+                        p_->discoveredApiLabel = friendlyPipeApiLabel(candidatePipe);
+                        p_->counter = {};
+                        return p_->apiTick(*snap.value, p_->discoveredApiLabel);
+                    }
+                    if (httpStatus == 401) p_->lastApiProbeSaw401 = true;
+                }
+
+                for (const auto& httpEp : p_->cachedHttpCandidates) {
+                    auto raw = readFromTcp(httpEp, p_->options.clash.secret, kProbeTimeoutMs);
+                    if (!raw) { p_->observeError(raw.error); continue; }
+                    int httpStatus = 0;
+                    auto snap = parseProxyHttpResponse(*raw.value, &httpStatus);
+                    if (snap) {
+                        p_->clearProxyEtwState();
+                        p_->discoveredHttpApi = httpEp;
+                        p_->discoveredApiLabel = !p_->cachedEnv.label.empty()
+                            ? p_->cachedEnv.label
+                            : fsutil::utf8ToWide(httpEp.hostHeader);
+                        p_->counter = {};
+                        return p_->apiTick(*snap.value, p_->discoveredApiLabel);
+                    }
+                    if (httpStatus == 401) p_->lastApiProbeSaw401 = true;
+                }
+            }
+
+            // Universal ETW proxy traffic matching (FlClash, v2rayN, sing-box, Xray, NekoBox, Shadowsocks, TUN, custom proxies)
+            if (p_->cachedEnv.rules.active) {
+                if (!p_->etw) {
+                    std::wstring err;
+                    bool denied = false;
+                    p_->etw = KernelEtwHub::acquire(p_->options.excludeLoopback, false, err, &denied);
+                    if (!p_->etw) {
+                        const std::wstring targetDesc = p_->cachedEnv.label.empty() ? L"代理软件" : p_->cachedEnv.label;
+                        return {{}, denied
+                            ? (L"已检测到 " + targetDesc + L"，通用代理采集需管理员权限（或配置 Clash API）")
+                            : std::move(err), false, {}};
+                    }
+                    p_->etwLoss = {};
+                    p_->etw->resetProxy();
+                    envRefreshed = true;
+                }
+                if (const ULONG stopped = p_->etw->stopped.load(std::memory_order_acquire)) {
+                    p_->clearProxyEtwState();
+                    return {{}, L"代理采集会话已停止：" + std::to_wstring(stopped), false, {}};
+                }
+                if (envRefreshed || !p_->ownsProxyEtwRules) {
+                    p_->etw->setProxyRules(std::make_shared<ProxyMatchRules>(p_->cachedEnv.rules));
+                    p_->ownsProxyEtwRules = true;
+                }
+                double spanSec = 0.0;
+                Tally bytes = p_->etw->takeProxy(&spanSec);
+                ULONG events{}, buffers{};
+                const bool known = p_->etw->queryLoss(events, buffers);
+                const bool complete = known && p_->etwLoss.observe(events, buffers);
+                Bytes totalProxied{};
+                for (const auto& [k, v] : bytes) totalProxied += v;
+                std::wstring status = p_->cachedEnv.label.empty() ? L"代理流量" : p_->cachedEnv.label;
+                if (known && (events || buffers)) {
+                    status += L"（ETW 丢失 " + std::to_wstring(events) + L"）";
+                }
+                const auto& match=p_->cachedEnv.rules;
+                auto source=match.tunIps.empty()?Basis::port:match.endpoints.empty()?Basis::tun:Basis::mixed;
+                return {std::move(bytes), std::move(status), true, totalProxied, complete, spanSec,source,p_->timeouts};
+            }
+
+            p_->clearProxyEtwState();
+            if (p_->lastApiProbeSaw401) {
+                return {{}, L"检测到代理控制接口但需要 Secret，请在设置中填写", false, {}};
+            }
+            return {{}, L"未检测到运行中的代理软件（支持系统代理、TUN 及 Clash API）", false, {},false,0,Basis::none,p_->timeouts};
         }
 
+        // Global mode (Windows ETW TCP/UDP)
         if (!p_->etw) {
             std::wstring err;
-            p_->etw = Etw::start(p_->options.excludeLoopback, err);
+            p_->etw = KernelEtwHub::acquire(p_->options.excludeLoopback, true, err);
             if (!p_->etw) {
                 reset();
                 return {{}, std::move(err), false, {}};
             }
+            p_->etwLoss = {};
+            p_->etw->resetGlobal();
         }
         if (const ULONG stopped = p_->etw->stopped.load(std::memory_order_acquire)) {
             reset();
             p_->etw.reset();
             return {{}, L"Windows 采集会话已停止：" + std::to_wstring(stopped), false, {}};
         }
+        double spanSec = 0.0;
+        Tally bytes = p_->etw->takeGlobal(&spanSec);
         ULONG events{}, buffers{};
         const bool known = p_->etw->queryLoss(events, buffers);
-        const bool complete = known && p_->etw->previousLoss.observe(events, buffers);
+        const bool complete = known && p_->etwLoss.observe(events, buffers);
         std::wstring status = L"Windows 全机 · TCP / UDP";
         if (!known) status = L"Windows 全机 · 无法读取 ETW 丢失统计";
         else if (events || buffers) status = L"Windows 全机 · ETW 丢失 " + std::to_wstring(events) +
             L" 个事件 / " + std::to_wstring(buffers) + L" 个缓冲区";
-        return {p_->etw->take(), std::move(status), true, {}, complete};
+        return {std::move(bytes), std::move(status), true, {}, complete, spanSec,Basis::global};
     } catch (const std::exception&) {
         return {{}, L"采集暂不可用", false, {}};
     }
@@ -1318,7 +2559,16 @@ Tick Collector::poll() {
 
 void Collector::reset() {
     p_->pipe.clear();
+    p_->discoveredHttpApi.reset();
+    p_->discoveredApiLabel.clear();
+    p_->lastApiProbeAt = 0;
+    p_->idleDelay = kEnvRefreshMs;
+    p_->lastEnvScanAt = 0;
     p_->counter = {};
     p_->pidCache.clear();
-    if (p_->etw) p_->etw->take();
+    p_->etwLoss = {};
+    if (p_->etw) {
+        if (p_->global) p_->etw->resetGlobal();
+        else p_->etw->resetProxy();
+    }
 }

@@ -133,6 +133,7 @@ void testParseMihomoSnapshotJson() {
     auto chainSnap = parseMihomoSnapshotJson(chainsJson, &err);
     CHECK(chainSnap.has_value());
     if (chainSnap && chainSnap->links.size() == 3) {
+        CHECK(chainSnap->basis == Basis::api);
         CHECK(chainSnap->links[0].external);
         CHECK(!chainSnap->links[1].external);
         CHECK(!chainSnap->links[2].external);
@@ -393,6 +394,7 @@ void testCollectorOptionsAndMockHttp() {
         CHECK(t3.bytes.size() == 2);
         CHECK(t3.bytes[L"C:\\Apps\\demo.exe"] == Bytes{150, 300});
         CHECK(t3.bytes[unknown] == Bytes{150, 200});
+        CHECK(t3.basis == Basis::destination);
         CHECK(t3.external == Bytes{150, 300});
 
         closesocket(listenSock);
@@ -412,12 +414,223 @@ void testCollectorOptionsAndMockHttp() {
     std::cout << "PASS: Collector options lifecycle and mock HTTP polling\n";
 }
 
+void testUniversalProxyMatchingAndParsing() {
+    // Windows ProxyServer string parsing
+    {
+        const auto p1 = parseWindowsProxyServerString(L"127.0.0.1:7890");
+        CHECK(p1.size() == 1 && p1[0] == ProxyTarget{L"127.0.0.1", 7890});
+
+        const auto p2 = parseWindowsProxyServerString(
+            L"http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891");
+        CHECK(p2.size() == 2);
+        CHECK(p2[0] == ProxyTarget{L"127.0.0.1", 7890});
+        CHECK(p2[1] == ProxyTarget{L"127.0.0.1", 7891});
+
+        const auto p3 = parseWindowsProxyServerString(L"http=http://localhost:10809;https=https://[::1]:7897");
+        CHECK(p3.size() == 2);
+        CHECK(p3[0] == ProxyTarget{L"localhost", 10809});
+        CHECK(p3[1] == ProxyTarget{L"::1", 7897});
+
+        CHECK(parseWindowsProxyServerString(L"").empty());
+        CHECK(parseWindowsProxyServerString(L"127.0.0.1:0").empty());
+        CHECK(parseWindowsProxyServerString(L"127.0.0.1:70000").empty());
+    }
+
+    // Manual proxy endpoint setting parsing (distinct from Clash HTTP/Pipe API)
+    {
+        auto t1 = parseProxyTargetEndpoint(L"127.0.0.1:7890");
+        CHECK(t1 && *t1 == ProxyTarget{L"127.0.0.1", 7890});
+        auto t2 = parseProxyTargetEndpoint(L"[::1]:10808");
+        CHECK(t2 && *t2 == ProxyTarget{L"::1", 10808});
+        auto t3 = parseProxyTargetEndpoint(L"proxy://192.168.1.5:7890/");
+        CHECK(t3 && *t3 == ProxyTarget{L"192.168.1.5", 7890});
+        auto t4 = parseProxyTargetEndpoint(L"socks5://localhost:10808");
+        CHECK(t4 && *t4 == ProxyTarget{L"localhost", 10808});
+
+        // Clash API / invalid schemes must NOT parse as bare proxy targets
+        CHECK(!parseProxyTargetEndpoint(L"http://127.0.0.1:9090").has_value());
+        CHECK(!parseProxyTargetEndpoint(L"https://127.0.0.1:9090").has_value());
+        CHECK(!parseProxyTargetEndpoint(L"ftp://127.0.0.1:9090").has_value());
+        CHECK(!parseProxyTargetEndpoint(L"\\\\.\\pipe\\verge-mihomo-1").has_value());
+        CHECK(!parseProxyTargetEndpoint(L"").has_value());
+    }
+
+    // Pipe candidate filtering: allow real Clash/Mihomo pipes, exclude service/helper IPC pipes
+    {
+        CHECK(isProxyPipeCandidateName(L"verge-mihomo-production-abc"));
+        CHECK(isProxyPipeCandidateName(L"mihomo-party-123"));
+        CHECK(isProxyPipeCandidateName(L"clash-nyanpasu-1"));
+        CHECK(isProxyPipeCandidateName(L"\\\\.\\pipe\\clash-meta"));
+        CHECK(!isProxyPipeCandidateName(L"clash-verge-service"));
+        CHECK(!isProxyPipeCandidateName(L"mihomo-service"));
+        CHECK(!isProxyPipeCandidateName(L"clash-helper"));
+        CHECK(!isProxyPipeCandidateName(L"FlClashCore_1007190f"));
+    }
+
+    // TUN adapter classification
+    {
+        CHECK(isProxyTunAdapter(L"FlClash", L"Wintun Userspace Tunnel"));
+        CHECK(isProxyTunAdapter(L"vgate0", L"Rust Wintun Tunnel Tunnel"));
+        CHECK(isProxyTunAdapter(L"Mihomo", L"Wintun Userspace Tunnel"));
+        CHECK(isProxyTunAdapter(L"sing-tun", L"sing-box TUN"));
+        CHECK(isProxyTunAdapter(L"wg0", L"WireGuard Tunnel"));
+        CHECK(!isProxyTunAdapter(L"以太网 3", L"Realtek Gaming GbE Family Controller"));
+        CHECK(!isProxyTunAdapter(L"WLAN 2", L"Intel(R) Wi-Fi 6E AX211 160MHz"));
+        CHECK(!isProxyTunAdapter(L"VMware Network Adapter VMnet8", L"VMware Virtual Ethernet Adapter for VMnet8"));
+        CHECK(!isProxyTunAdapter(L"vEthernet (WSL (Hyper-V firewall))", L"Hyper-V Virtual Ethernet Adapter"));
+        CHECK(!isProxyTunAdapter(L"蓝牙网络连接", L"Bluetooth Device (Personal Area Network)"));
+    }
+
+    // ETW packet matching for local proxy ports, wildcard listeners, remote LAN proxies, IPv6/v4-mapped, and TUN
+    {
+        ProxyMatchRules rules;
+        rules.active = true;
+        rules.excludedPids = {68680};
+
+        // FlClash local proxy on 127.0.0.1:7890
+        ProxyEndpointRule epLocal{};
+        epLocal.port = 7890;
+        epLocal.family = AF_INET;
+        epLocal.ip[0] = 127; epLocal.ip[1] = 0; epLocal.ip[2] = 0; epLocal.ip[3] = 1;
+        rules.endpoints.push_back(epLocal);
+
+        // Wildcard proxy on 0.0.0.0:10808
+        ProxyEndpointRule epWild{};
+        epWild.port = 10808;
+        epWild.family = AF_INET;
+        epWild.wildcardLocal = true;
+        rules.endpoints.push_back(epWild);
+
+        // Local LAN IP 192.168.2.8
+        ProxyIpAddr lanIp{AF_INET, {192, 168, 2, 8}};
+        rules.localMachineIps.push_back(lanIp);
+
+        // TUN adapter IP 172.19.0.1
+        ProxyIpAddr tunIp{AF_INET, {172, 19, 0, 1}};
+        rules.tunIps.push_back(tunIp);
+
+        const unsigned char loop4[4]{127, 0, 0, 1};
+        const unsigned char lan4[4]{192, 168, 2, 8};
+        const unsigned char pub4[4]{93, 184, 216, 34};
+        const unsigned char tun4[4]{172, 19, 0, 1};
+        const unsigned char fakeIp4[4]{198, 18, 0, 7};
+        const unsigned char mcast4[4]{224, 0, 0, 251};
+        const unsigned char mappedLoop6[16]{0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF, 127,0,0,1};
+
+        // Excluded proxy core PID
+        CHECK(rules.isExcludedPid(68680));
+        CHECK(!rules.isExcludedPid(12345));
+
+        // Send and Recv to/from 127.0.0.1:7890 both match (regardless of saddr/daddr convention)
+        CHECK(rules.matchesPacket(false, loop4, loop4, 7890, 54321));
+        CHECK(rules.matchesPacket(false, loop4, loop4, 54321, 7890));
+        // IPv4-mapped IPv6 ::ffff:127.0.0.1:7890 also matches
+        CHECK(rules.matchesPacket(true, mappedLoop6, mappedLoop6, 7890, 54321));
+        // Unrelated loopback port must NOT match
+        CHECK(!rules.matchesPacket(false, loop4, loop4, 8080, 54321));
+
+        // Wildcard 0.0.0.0:10808 matches loopback and local LAN IP, but NOT remote public IP on port 10808
+        CHECK(rules.matchesPacket(false, loop4, loop4, 10808, 50000));
+        CHECK(rules.matchesPacket(false, lan4, lan4, 10808, 50000));
+        CHECK(!rules.matchesPacket(false, pub4, lan4, 10808, 50000));
+
+        // Direct internet traffic on Ethernet must NOT match
+        CHECK(!rules.matchesPacket(false, pub4, lan4, 443, 55000));
+        CHECK(!rules.matchesPacket(false, lan4, pub4, 55000, 443));
+
+        // TUN traffic (both public IP and Mihomo/FlClash Fake-IP 198.18.x.x) matches Send & Recv
+        CHECK(rules.matchesPacket(false, pub4, tun4, 443, 56000));
+        CHECK(rules.matchesPacket(false, tun4, pub4, 56000, 443));
+        CHECK(rules.matchesPacket(false, fakeIp4, tun4, 443, 56001));
+        CHECK(rules.matchesPacket(false, tun4, fakeIp4, 56001, 443));
+        // Multicast / loopback noise on TUN must NOT match
+        CHECK(!rules.matchesPacket(false, mcast4, tun4, 5353, 5353));
+        CHECK(!rules.matchesPacket(false, loop4, tun4, 53, 56002));
+    }
+
+    // Smoke-test live environment inspection (safe with or without elevation)
+    const auto env = inspectLocalProxyEnvironment();
+    (void)env;
+
+    std::cout << "PASS: universal proxy parsing, TUN detection, and ETW packet matching\n";
+}
+
+void testEtwBucketQueueWatermark() {
+    // Repro: steady 64 MiB/s stream delivered in erratic ~1000ms ETW FlushTimer waves
+    // while poller jitters across the 1s delivery boundary (e.g. 3980 -> 5010 -> 5980 -> 6980).
+    // With the 1500ms watermark, every steady-state tick must stay strictly flat at 64.0 MiB/s.
+    constexpr uint64_t kBytesPer100ms = 64ULL * 1024 * 1024 / 10; // 6.4 MiB / 100ms
+    const std::wstring app = L"C:\\Apps\\downloader.exe";
+
+    EtwBucketQueue q;
+    q.reset(10000);
+
+    uint64_t nextEmitMs = 10000;
+    uint64_t totalInjected = 0;
+    uint64_t totalDrained = 0;
+
+    auto deliverWaveUpTo = [&](uint64_t upToMs) {
+        while (nextEmitMs < upToMs) {
+            q.add(nextEmitMs + 25, app, Bytes{0, kBytesPer100ms});
+            totalInjected += kBytesPer100ms;
+            nextEmitMs += 100;
+        }
+    };
+
+    // Simulate 20 seconds with jittered ETW 1s FlushTimer arrivals and jittered poll times crossing boundaries
+    const int pollJitter[20]{-20, 10, -20, 40, -30, 15, -25, 65, -20, 5, -15, 55, -25, 20, -10, 45, -30, 10, -20, 0};
+    const int flushJitter[20]{0, 40, -30, 80, 10, -20, 90, 20, -10, 60, 0, 110, -20, 30, 50, -10, 70, 0, 20, 0};
+
+    uint64_t nextFlushWave = 11000;
+    for (int sec = 1; sec <= 20; ++sec) {
+        const uint64_t pollNow = 10000ULL + uint64_t(sec) * 1000ULL + uint64_t(int64_t(pollJitter[sec - 1]));
+        while (nextFlushWave + uint64_t(int64_t(flushJitter[(nextFlushWave / 1000 - 11) % 20])) <= pollNow) {
+            deliverWaveUpTo(nextFlushWave);
+            nextFlushWave += 1000;
+        }
+        double spanSec = 0.0;
+        Tally t = q.drain(pollNow, &spanSec);
+        uint64_t down = t.contains(app) ? t[app].down : 0ULL;
+        totalDrained += down;
+        if (sec >= 3) {
+            CHECK(spanSec >= 0.85 && spanSec <= 1.15);
+            const double rateMiB = (double(down) / spanSec) / double(1024 * 1024);
+            CHECK(rateMiB >= 63.9 && rateMiB <= 64.1);
+        }
+    }
+
+    // Drain remaining watermark tail after advancing past all delivered events -> 100% byte conservation
+    deliverWaveUpTo(31000);
+    double tailSpan = 0.0;
+    Tally tail = q.drain(35000, &tailSpan);
+    if (tail.contains(app)) totalDrained += tail[app].down;
+    CHECK(totalDrained == totalInjected);
+    CHECK(q.empty());
+
+    // Bounded memory folding when unpolled for > kMaxPendingBuckets (still 100% byte conservation)
+    {
+        EtwBucketQueue bounded;
+        uint64_t expected = 0;
+        for (uint64_t i = 0; i < EtwBucketQueue::kMaxPendingBuckets + 150; ++i) {
+            bounded.add(100000ULL + i * EtwBucketQueue::kBucketMs, app, Bytes{10, 20});
+            expected += 20;
+        }
+        CHECK(bounded.bucketCount() <= EtwBucketQueue::kMaxPendingBuckets);
+        Tally all = bounded.drain(500000ULL, nullptr);
+        CHECK(all.contains(app) && all[app].down == expected);
+    }
+
+    std::cout << "PASS: EtwBucketQueue watermark stability, byte conservation, and bounded memory\n";
+}
+
 } // namespace
 
 int main() {
     testParseMihomoSnapshotJson();
     testExtractHttpBody();
     testParseGoTimestampFileTime();
+    testUniversalProxyMatchingAndParsing();
+    testEtwBucketQueueWatermark();
     testCollectorOptionsAndMockHttp();
     if (gFailures != 0) {
         std::cerr << "FAILED with " << gFailures << " error(s)\n";

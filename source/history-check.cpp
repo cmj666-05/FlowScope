@@ -1,5 +1,10 @@
 #include <windows.h>
 #include "history.hpp"
+#include "insights.hpp"
+#include <deque>
+#include <memory>
+#include <algorithm>
+#include "live_timeline.hpp"
 #include "history_view.hpp"
 #include "common.hpp"
 #include "version.hpp"
@@ -215,7 +220,55 @@ int testFilteredPageAndCoverage() {
     return 0;
 }
 
+int checkTimeline() {
+    LiveTimeline series;
+    Frame frame; frame.tick.live=true; frame.tick.bytes={{L"A.exe",{100,200}},{L"B.exe",{50,25}}};
+    for (int hour=1;hour<=72;++hour) {
+        for (int t=0;t<3600;++t) { frame.polled+=1000;series.add(frame); }
+        if (hour!=24 && hour!=72) continue;
+        if (series.raw.size()!=300 || series.five.size()!=60 || series.thirty.size()!=60) return 162;
+        for (int window:{1,5,30}) {
+            auto apps=series.project(window,L"a.exe",L"b.exe");
+            if (apps.size()!=60 || apps.front().down!=300 || apps.back().up!=75) return 163;
+            auto single=series.project(window,L"a.exe",L"");
+            if (single.front().down!=200 || single.back().up!=100) return 164;
+            auto combined=series.project(window,L"",L"");
+            if (combined.back().down!=225 || combined.front().up!=150) return 165;
+        }
+        std::cout<<"PASS: "<<hour<<" simulated hours, bounded timeline and A/B rates\n";
+    }
+    return 0;
+}
+int checkAnalytics() {
+    insights::Options opts; opts.limit=1000; opts.resetDay=31;
+    auto p=insights::plan(20240228,opts,800,300,3);
+    if (p.cycle.first!=20240131 || p.cycle.next!=20240229 || p.threshold!=80 || p.average!=100) return 151;
+    opts.adjustmentCycle=20240229; opts.correction=-100;
+    p=insights::plan(20240301,opts,1000,0,0);
+    if (p.threshold!=90 || p.left!=100 || p.cycle.next!=20240331) return 152;
+    if (insights::plan(20240331,opts,1000,0,0).threshold!=100) return 153;
+    opts.cycleDays=10; opts.anchor=20241226;
+    if (insights::billingCycle(20250105,opts).first!=20250105 || insights::billingCycle(20250105,opts).next!=20250115) return 154;
+    History db(L":memory:"); const int day=20261202,prev=20261201;
+    ExtraBatch data;
+    data.sources[{day,Basis::api}]={20,30}; data.sources[{day,Basis::tun}]={0,10};
+    data.record({day,88,0},{5281,L"a.exe",5,40,39});
+    MinuteBatches fresh; fresh[{day,88,0}]={{L"a.exe",{5,40}},{L"b.exe",{0,2}}};
+    if (!db.write({},{{day,0,0,{{L"a",90}}},{day,3,0,{{L"a",60}}},{prev,3,0,{{L"a",31}}}},{{day,{20,40}}},fresh,data)) return 155;
+    if (db.sources(day,day).at(Basis::tun).down!=10 || db.proxyDays(prev,day).at(day).bytes.total()!=60) return 156;
+    auto comparison=db.compareDownloads(0,day,prev,4,true);
+    if (comparison.matched!=1 || !comparison.ready || comparison.delta!=29 || db.compareDownloads(0,day,prev,4).ready) return 157;
+    if (db.minuteSeries(0,day).at(0).bytes.total()!=47 || db.minuteSeries(0,day,L"A.exe").at(0).bytes.total()!=45) return 158;
+    data={}; data.record({day,88,0},{5282,L"b.exe",1,4,3});
+    if (!db.write({},{},{},{},data) || db.peaks(0,prev,day).at(0).second.path!=L"a.exe") return 159;
+    if (!db.pruneMinutes(day+1,day,day) || db.peaks(0,prev,day).size()!=1 || db.minuteSeries(0,day).empty()) return 160;
+    if (!db.pruneMinutes(day+1) || !db.peaks(0,prev,day).empty() || !db.minuteSeries(0,day).empty()) return 161;
+    std::cout<<"PASS: billing cycles, calibration, thresholds, coverage intersection, sources, peaks and retention\n";
+    return 0;
+}
 int main() {
+    if (const auto rc=checkTimeline()) return rc;
+    if (const auto rc=checkAnalytics()) return rc;
     if (const int rc = testFilteredPageAndCoverage(); rc != 0) return rc;
     if (const int rc = testInsights(); rc != 0) return rc;
     if (const int rc = testCommonAndVersion(); rc != 0) return rc;
