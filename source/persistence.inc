@@ -272,7 +272,7 @@
             bool curDiskError = false;
             if (store.ready()) {
                 loggedNotReady = false;
-                if (!batch.empty() || !minutes.empty() || !proxy.empty()) {
+                if (!batch.empty() || !minutes.empty() || !proxy.empty() || !extra.resources.empty()) {
                     if (store.write(batch, minutes, proxy, recent, extra)) {
                         historyRevision.fetch_add(1, std::memory_order_release);
                         std::lock_guard<std::mutex> lk(pendingLock);

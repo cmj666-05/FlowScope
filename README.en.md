@@ -9,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe">Direct download</a> ·
-  <a href="https://github.com/cmj666-05/FlowScope/releases/download/v1.5.1/FlowScope-v1.5.1.exe">GitHub download</a> ·
-  <a href="docs/CHANGELOG-v1.5.1.md">Release notes</a> ·
+  <a href="https://flow.cmjjj.com/flowscope/FlowScope-v1.5.2.exe">Direct download</a> ·
+  <a href="https://github.com/cmj666-05/FlowScope/releases/download/v1.5.2/FlowScope-v1.5.2.exe">GitHub download</a> ·
+  <a href="docs/CHANGELOG-v1.5.2.md">Release notes</a> ·
   <a href="https://github.com/cmj666-05/FlowScope/issues">Report an issue</a>
 </p>
 
@@ -19,11 +19,11 @@
 
 *Traffic in this screenshot comes from a local demo feed.*
 
-**Built to run in the background.** FlowScope uses C++ and the native Win32 interface. When minimized or sent to the system tray, it stops ranking and scrolling animations and frees graphics buffers while continuing to track traffic by app. The bottom of the main window shows FlowScope’s own CPU and memory usage in real time.
+**Built to run in the background.** FlowScope uses C++ and the native Win32 interface. When minimized or sent to the system tray, it stops ranking and scrolling animations and frees graphics buffers while continuing to track traffic by app. The footer shows FlowScope’s own memory usage. CPU and GPU monitoring are off by default. No resource sampling thread starts when both are off.
 
 ## Quick start
 
-1. Download [FlowScope v1.5.1](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe) and double-click it to run. The [update manifest](https://flow.cmjjj.com/flowscope/latest.json) lists the version and SHA-256 digest.
+1. Download [FlowScope v1.5.2](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.2.exe) and double-click it to run. The [update manifest](https://flow.cmjjj.com/flowscope/latest.json) lists the version and SHA-256 digest.
 2. Windows global monitoring is selected by default. Run as administrator. To track proxy traffic separately, open Settings → Collection (设置 → 采集设置) and enable 启用代理流量. Turning it off stops proxy detection and accounting while keeping history and connection settings.
 3. Open Settings → Software updates (设置 → 软件更新) to check for releases. The updater compares the two download routes when they offer the same version and SHA-256 hash. The first route to return executable data is tried first.
 
@@ -56,10 +56,14 @@ On Windows x64, install MinGW-w64 GCC 15 with C++20 support and add the director
 
 The script checks traffic attribution, collection, history, updates, and Markdown handling, then builds `build/FlowScope.exe`.
 
+To package a release, write the next patch version’s notes in `docs/CHANGELOG-vX.Y.Z.md`, then run `.\source\package.ps1`. It increments the patch version, updates the download links in both READMEs, runs the checks and verifies the EXE version before writing the package to `dist/`. Local builds keep the current version.
+
 FlowScope uses nlohmann/json v3.12.0 for JSON parsing. [Third-party MIT license](source/vendor/LICENSE.MIT)
 
-## [Stable release v1.5.1](docs/CHANGELOG-v1.5.1.md)
+## [Stable release v1.5.2](docs/CHANGELOG-v1.5.2.md)
+
+Under Settings → Taskbar and floating window, preview the speed displays and turn on CPU and GPU monitoring independently. Resource history shows the per-minute average and peak for system CPU usage and the busiest GPU engine. Disabling a metric hides it and stops collection. Existing records are kept for up to seven days. Double-click an app in history to see uploads and downloads for the selected period.
 
 Switch between 1, 5, or 30 minutes in the live graph and click the status line for collection details. History has separate views for application usage, peaks, minute trends and yesterday’s comparison. Export uses the interval summary. Settings groups appearance, rankings, collection, quotas, alerts, tray features and software updates in the sidebar. Click a row to focus its graph, Ctrl-click another for a combined-rate comparison, or double-click for hourly history. Right-click a heading to hide columns, drag a divider to resize, or right-click an app to pin it, set a label, group, or daily alert. Pausing the display keeps accounting active. Stop collection under Settings → Collection or in the tray menu.
 
-Minute totals are retained for 7 days and the fastest combined sample per minute for 30 days. Plans support a monthly reset or a fixed number of days, current-cycle corrections, 80/90/100 percent alerts and an estimated remaining duration. The dual-speed icon and floating window are opt-in. The settings file migrates the proxy secret to current-user Windows DPAPI on startup. Use a separate `--data-dir` for trial runs. Versions before 1.5.0 cannot read the protected secret format.
+Minute totals are retained for 7 days and the fastest combined sample per minute for 30 days. Plans support a monthly reset or a fixed number of days, current-cycle corrections, 80/90/100 percent alerts and an estimated remaining duration. The taskbar window, tray speed icon and floating window are opt-in. The settings file migrates the proxy secret to current-user Windows DPAPI on startup. Use a separate `--data-dir` for trial runs. Versions before 1.5.0 cannot read the protected secret format.

@@ -19,13 +19,36 @@ struct Peak {
     uint64_t upload{}, download{}, top{};
     uint64_t rate() const { return upload+download; }
 };
+// Hundredths of a percent. A missing sample is not a zero reading.
+struct ResourceMinute {
+    int day{}, minute{}, kind{}; // 0 CPU, 1 GPU
+    auto operator<=>(const ResourceMinute&) const = default;
+};
+struct ResourceStats {
+    uint64_t sum{}, samples{};
+    int peak{};
+    void merge(const ResourceStats& other) {
+        sum += other.sum;
+        samples += other.samples;
+        peak = std::max(peak,other.peak);
+    }
+};
+using ResourceMinutes = std::map<ResourceMinute, ResourceStats>;
 struct ExtraBatch {
+    ResourceMinutes resources;
+    void recordResource(ResourceMinute key, int value) {
+        if (value < 0 || value > 10000) return;
+        resources[key].merge({uint64_t(value),1,value});
+        while (resources.size() > 2*7*1440) resources.erase(resources.begin());
+    }
     std::map<std::pair<int,Basis>, Bytes> sources;
     std::map<MinuteBucket,Peak> peaks;
     void record(MinuteBucket key, const Peak& peak) {
         if (peak.rate() && peaks[key].rate()<peak.rate()) peaks[key]=peak;
     }
     void merge(const ExtraBatch& other) {
+        for (const auto& [key,stats] : other.resources) resources[key].merge(stats);
+        while (resources.size() > 2*7*1440) resources.erase(resources.begin());
         for (auto& [k,b]:other.sources) sources[k]+=b;
         for (auto& [k,v]:other.peaks) record(k,v);
     }
@@ -98,6 +121,7 @@ struct History {
     std::map<Basis,Bytes> sources(int first,int last);
     std::vector<std::pair<int,Peak>> peaks(int mode,int first,int last,const std::wstring& path={});
     std::vector<SlotUsage> minuteSeries(int mode,int day,const std::wstring& path={});
+    ResourceMinutes resourceMinutes(int first,int last,unsigned mask);
     ProxyUsage dailyProxy(int day);
     bool pruneMinutes(int firstDay, int recentFrom=0, int peaksFrom=0);
     DayComparison compareDownloads(int mode, int today, int yesterday, int until, bool matchedOnly=false);

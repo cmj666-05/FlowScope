@@ -92,6 +92,7 @@
         case colsId: showColumns(); return;
         case matchedId: o.matched=!o.matched; if (tab==1) getHistory(); break;
         case traySpeedId: o.traySpeed=!o.traySpeed; break;
+        case taskbarId: o.taskbar=!o.taskbar; break;
         case overlayId: o.floating=!o.floating; break;
         case autoHideId: o.hideFullscreen=!o.hideFullscreen; break;
         case groupsId: o.autoGroup=!o.autoGroup; break;
@@ -101,5 +102,6 @@
         saveSettings();
         if (tab==2) RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
         pinnedSample=-1; shownCurveMode=-1; ++rateHistorySeq[int(globalMode)];
+        if (id==taskbarId || id==overlayId || id==autoHideId || (id>=unit0Id && id<=unit2Id)) syncOverlay();
         lastTrayTooltip.clear(); updateTrayTooltip(); rebuildRealtimeRows(); InvalidateRect(hwnd,nullptr,FALSE);
     }

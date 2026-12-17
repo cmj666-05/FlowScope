@@ -3,6 +3,8 @@
 #include <set>
 
 namespace fs_history {
+inline constexpr int appUsageDetail = 4;
+inline constexpr int resourceDetail = 5;
 using Names = std::unordered_map<std::wstring, std::wstring>;
 struct Scope {
     int mode{}, first{}, last{};
@@ -16,6 +18,7 @@ struct Request {
     int view{}, granularity{}, drillDay{}, drillHour{-1}, sortColumn{3};
     bool descending{}, compare{}, matchedOnly{};
     int yesterday{}, until{}, detail{};
+    unsigned resourceMask{};
     uint64_t revision{};
     bool operator==(const Request&) const = default;
 };
@@ -29,6 +32,7 @@ struct Page {
     DayComparison comparison;
     std::vector<std::pair<int,Peak>> peaks;
     std::vector<SlotUsage> minutes;
+    ResourceMinutes resources;
     bool needsApp{};
     bool available{};
 };
@@ -90,6 +94,14 @@ public:
         }
         if (r.compare) page.comparison = db.compareDownloads(r.scope.mode, r.scope.last, r.yesterday, r.until, r.matchedOnly);
         // Read details on the same worker, using the same scope and revision as the KPI strip.
+        if (r.detail == resourceDetail && r.resourceMask)
+            page.resources=db.resourceMinutes(r.drillDay?r.drillDay:r.scope.first,
+                r.drillDay?r.drillDay:r.scope.last,r.resourceMask);
+        if (r.detail == appUsageDetail && !r.scope.exactPath.empty() &&
+            (r.drillDay || r.scope.first == r.scope.last)) {
+            const int day = r.drillDay ? r.drillDay : r.scope.first;
+            page.minutes = db.minuteSeries(r.scope.mode, day, r.scope.exactPath);
+        }
         if (r.detail==1 || r.detail==2) {
             const int day=r.drillDay ? r.drillDay : r.scope.last;
             std::wstring path=r.scope.exactPath;

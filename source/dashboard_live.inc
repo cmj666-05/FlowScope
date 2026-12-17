@@ -5,7 +5,6 @@
     ULONGLONG bootTime{GetTickCount64()}, lastBurst[2]{};
     std::map<std::pair<int,std::wstring>,int> alertedApps;
     struct Frozen { Bytes live[2],today[2],range; double seconds[2]; ProxyUsage proxy; } frozen{};
-    HWND overlay{};
     int divider{-1},dragStart{},dragNeighbor{};
     std::array<int,5> dragWidths{};
     RECT plotTitle{}, plotWindow{}, planRect{}, infoRect{};
@@ -156,6 +155,8 @@
             liveBytes[m]={}; livePerApp[m].clear(); modeLive[m]=false;
             modeStatus[m]=!m && !prefs.proxyEnabled?L"代理流量已关闭":pauseFlag?L"采集已停止 · 不再记账":connecting;
         }
+        syncResourceMonitor();
+        syncOverlay();
         if (auto stop=GetDlgItem(hwnd,stopId)) InvalidateRect(stop,nullptr,FALSE);
         rebuildRealtimeRows(); updateTrayTooltip(); InvalidateRect(hwnd,nullptr,FALSE);
     }

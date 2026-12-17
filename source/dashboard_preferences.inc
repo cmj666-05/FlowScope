@@ -1,9 +1,9 @@
     // One layout model drives painting, native edit placement and mouse hit testing.
     int settingsPage{}, hoverSection{-1};
-    enum : int { notifyQuotaId=601, savePlanId, saveBurstId, unitChoiceId, sortChoiceId, columnsChoiceId, resetLayoutId, proxyEnabledId };
+    enum : int { notifyQuotaId=601, savePlanId, saveBurstId, unitChoiceId, sortChoiceId, columnsChoiceId, resetLayoutId, proxyEnabledId, monitorCpuId, monitorGpuId };
     std::array<HWND,6> planEdits{};
     std::vector<HWND> preferenceControls;
-    inline static constexpr const wchar_t* sections[]{L"常规设置",L"外观与显示",L"应用排行",L"采集设置",L"流量套餐",L"通知与提醒",L"托盘与悬浮窗",L"软件更新"};
+    inline static constexpr const wchar_t* sections[]{L"常规设置",L"外观与显示",L"应用排行",L"采集设置",L"流量套餐",L"通知与提醒",L"任务栏与悬浮窗",L"软件更新"};
     struct PrefRow { const wchar_t* name; const wchar_t* help; int control; };
     std::vector<PrefRow> preferenceRows(int page) const {
         switch (page) {
@@ -33,9 +33,12 @@
         case 5: return {{L"套餐用量提醒",L"本期额度达到 80%、90% 和 100% 时提醒",notifyQuotaId},
             {L"速率提醒 (MiB/s)",L"上传与下载合计达到阈值时提醒，填 0 关闭",2206},
             {L"应用用量提醒",L"在实时排行中右键应用，选择应用规则并填写每日上限",0}};
-        case 6: return {{L"托盘显示实时网速",L"用动态网速替代托盘图标",traySpeedId},
-            {L"桌面悬浮窗",L"拖动调整位置，双击回到主窗口",overlayId},
-            {L"全屏时隐藏悬浮窗",L"退出全屏后自动恢复显示",autoHideId}};
+        case 6: return {{L"任务栏窗口",L"在通知区旁显示网速和资源占用",taskbarId},
+            {L"主悬浮窗",L"可拖动，双击打开主窗口",overlayId},
+            {L"托盘网速",L"上排显示下载，下排显示上传",traySpeedId},
+            {L"全屏时隐藏主悬浮窗",L"退出全屏后自动恢复显示",autoHideId},
+            {L"CPU 监控",L"显示整机 CPU 占用并按分钟记录，最多保留 7 天",monitorCpuId},
+            {L"GPU 监控",L"显示最忙的 GPU 引擎占用并按分钟记录，最多保留 7 天",monitorGpuId}};
         default: return {};
         }
     }
@@ -66,7 +69,7 @@
         SetDlgItemTextW(hwnd,2201,decimal(o.limit/1e9,3).c_str());
         SetDlgItemInt(hwnd,2202,o.resetDay,FALSE); SetDlgItemInt(hwnd,2203,o.cycleDays,FALSE);
         SetDlgItemInt(hwnd,2204,o.anchor?o.anchor:localDay(),FALSE); SetDlgItemInt(hwnd,2206,o.burstMiB,FALSE);
-        for (int id:{int(traySpeedId),int(overlayId),int(autoHideId),int(compactId),int(groupsId),int(notifyQuotaId),int(proxyEnabledId)})
+        for (int id:{int(traySpeedId),int(taskbarId),int(overlayId),int(autoHideId),int(compactId),int(groupsId),int(notifyQuotaId),int(proxyEnabledId),int(monitorCpuId),int(monitorGpuId)})
             preferenceControls.push_back(makeBtn(L"",id));
         preferenceControls.push_back(makeBtn(L"保存套餐",savePlanId));
         preferenceControls.push_back(makeBtn(L"保存阈值",saveBurstId));
@@ -78,6 +81,9 @@
         const auto& o=prefs.insights;
         switch (id) {
         case traySpeedId:return o.traySpeed;
+        case monitorCpuId:return o.monitorCpu;
+        case monitorGpuId:return o.monitorGpu;
+        case taskbarId:return o.taskbar;
         case overlayId:return o.floating;
         case autoHideId:return o.hideFullscreen;
         case compactId:return o.compact;
@@ -118,7 +124,7 @@
         const int top=contentTop(),bottom=h-footerHeight()-10;
         const int step=std::clamp((bottom-top-48)/8,32,46);
         const int split=bottom-(settingsPage==3?148:0);
-        constexpr int rowCounts[]={5,4,5,4,5,3,3,1};
+        constexpr int rowCounts[]={5,4,5,4,5,3,6,1};
         const int n=rowCounts[settingsPage];
         const int y=top+57;
         const int rowH=std::clamp((split-y-((settingsPage==4 || settingsPage==5)?54:14))/n,34,77);
@@ -181,6 +187,17 @@
         if (code!=BN_CLICKED) return false;
         auto& o=prefs.insights;
         if (id==savePlanId || id==saveBurstId) { savePlanFields(id==saveBurstId); return true; }
+        if (id==monitorCpuId || id==monitorGpuId) {
+            bool& selected = id==monitorCpuId ? o.monitorCpu : o.monitorGpu;
+            selected=!selected;
+            if (saveSettings(false,false,selected?L"已开启监控，可在历史统计中查看资源记录":L"已停用监控，保留已有记录")) {
+                syncResourceMonitor();
+                syncOverlay();
+                if (detailMode==fs_history::resourceDetail) detailMode=0;
+            } else selected=!selected;
+            RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            return true;
+        }
         if (id==proxyEnabledId) {
             prefs.proxyEnabled=!prefs.proxyEnabled;
             if (saveSettings(false,false,prefs.proxyEnabled?L"已开启代理流量":L"已关闭代理流量，保留历史记录")) {
@@ -197,6 +214,39 @@
         else if (id==resetLayoutId) { o.hidden=0; o.widths=insights::Options{}.widths; }
         else return false;
         saveSettings(); RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN); return true;
+    }
+    void paintRatePreference(const Surface& s, const PrefLayout& l, const PrefRow& row, int cy) const {
+        const auto& t = s.T();
+        const bool tray = row.control == traySpeedId;
+        const bool bar = row.control == taskbarId;
+        const bool preview = l.right - l.x >= 510 && l.rowH >= (tray ? 48 : bar ? 42 : ratePanelH+4);
+        const int end = l.right - 60;
+        const int textX = l.x + 45;
+        const int textW = (preview ? end - ratePanelW - 8 : end) - textX;
+        const bool hint = l.rowH >= 46;
+        const COLORREF ink = bar ? t.accentBlue : tray ? t.inkSecondary : t.downColor;
+        s.round(float(l.x), float(cy - 17), 34.f, 34.f, ink, ink, 10.f, t.isDark ? 42 : 22, 0.f, 0);
+        s.txt(railFont, ink, bar ? L"\uE737" : tray ? L"\uE9D2" : L"\uE7F4", l.x, cy-17, 34, 34, DT_CENTER);
+        s.txt(titleFont, t.inkPrimary, row.name, textX, cy-(hint?20:11), textW, 22);
+        if (hint) s.txt(metaFont, t.inkMuted, row.help, textX, cy+2, textW, 19);
+        if (!preview) return;
+        if (tray) {
+            // Use the actual notification icon pixels, at twice the usual size.
+            auto sample = ratePixels(12. * 1024 * 1024, 648. * 1024);
+            Gdiplus::Bitmap icon(32,32,32*4,PixelFormat32bppPARGB,
+                reinterpret_cast<BYTE*>(sample.data()));
+            const int x = end - ratePanelW;
+            s.round(float(x), float(cy-21), ratePanelW, 42.f, t.softBg, t.borderCol, 12.f);
+            if (s.gfx) s.gfx->DrawImage(&icon, s.px(x+12), s.px(cy-16), s.px(32), s.px(32));
+            s.txt(boldFont,t.inkSecondary,L"下载",x+56,cy-19,36,19);
+            s.txt(boldFont,t.inkSecondary,L"上传",x+56,cy,36,19);
+            s.txt(monoFont,t.inkPrimary,L"12 MiB/s",x+94,cy-19,ratePanelW-110,19,DT_RIGHT);
+            s.txt(monoFont,t.inkPrimary,L"648 KiB/s",x+94,cy,ratePanelW-110,19,DT_RIGHT);
+        } else {
+            const RateReadings demo{units(648.*1024,true),units(12.*1024*1024,true),13,58,26,enabledResources()};
+            if (bar) drawBarPanel(s,end-(ratePanelW+taskWidth(demo.mask))/2,cy-barH/2,demo,boldFont,pillFont);
+            else drawRatePanel(s,end-ratePanelW,cy-ratePanelH/2,demo,numFont,boldFont,pillFont);
+        }
     }
     void paintPreferences(const Surface& s,int w,int h) {
         const auto& t=s.T(); const auto l=prefLayout(w,h);
@@ -215,6 +265,8 @@
         if (settingsPage==7) return;
         s.card(l.x-20,l.top,width+40,l.split-l.top,13.f);
         s.txt(brandFont,t.inkPrimary,sections[settingsPage],l.x,l.top+13,width-170,30);
+        if (settingsPage == 6 && width >= 510 && l.rowH >= 42)
+            s.txt(metaFont, t.inkMuted, L"样式预览", l.right-60-ratePanelW, l.top+13, ratePanelW, 30, DT_CENTER);
         if (settingsPage==4) {
             const auto o=currentPlan(prefs.insights);
             const auto label=!prefs.insights.limit?std::wstring(L"未设置额度"):L"本期已用  "+gb(o.used)+L"   /   "+gb(prefs.insights.limit);
@@ -227,6 +279,10 @@
             const bool choice=id>=unitChoiceId && id<=columnsChoiceId;
             int limit=choice?int(l.choice(id,n).left)-l.x-12:width-(id?160:0);
             if (n) s.line(l.x,cy-l.rowH/2,l.right,cy-l.rowH/2,t.dividerCol);
+            if (id == traySpeedId || id == taskbarId || id == overlayId) {
+                paintRatePreference(s, l, row, cy);
+                continue;
+            }
             const bool hint=l.rowH>=43 || !id;
             s.txt(titleFont,t.inkPrimary,row.name,l.x,cy-(hint?20:11),limit,22);
             if (hint) s.txt(metaFont,t.inkMuted,row.help,l.x,cy+2,limit,19);

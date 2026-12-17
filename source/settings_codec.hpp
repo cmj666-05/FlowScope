@@ -37,7 +37,8 @@ std::string encodeOptions(const insights::Options& o) {
     Json j={{"sort",o.defaultSort},{"notify",o.quotaNotify},{"unit",o.speedUnit},{"window",o.windowMinutes},{"reset",o.resetDay},{"days",o.cycleDays},
         {"anchor",o.anchor},{"cycle",o.adjustmentCycle},{"offset",o.correction},{"limit",o.limit},
         {"alertCycle",o.alertCycle},{"alerted",o.alerted},{"burst",o.burstMiB},{"matched",o.matched},
-        {"tray",o.traySpeed},{"float",o.floating},{"compact",o.compact},{"groups",o.autoGroup},
+        {"cpu",o.monitorCpu},{"gpu",o.monitorGpu},
+        {"tray",o.traySpeed},{"taskbar",o.taskbar},{"float",o.floating},{"compact",o.compact},{"groups",o.autoGroup},
         {"fullscreen",o.hideFullscreen},{"hidden",o.hidden},{"widths",o.widths}};
     for (const auto& [k,v]:o.rules) j["rules"][fsutil::wideToUtf8(k)]={fsutil::wideToUtf8(v.alias),
         fsutil::wideToUtf8(v.group),v.pinned,v.dailyMiB};
@@ -55,7 +56,8 @@ insights::Options decodeOptions(std::wstring_view s) {
         o.limit=std::min<uint64_t>(j.value("limit",uint64_t(0)),10000000000000000ULL);
         o.alertCycle=j.value("alertCycle",0); o.alerted=j.value("alerted",0);
         o.burstMiB=j.value("burst",0u); o.matched=j.value("matched",true);
-        o.traySpeed=j.value("tray",false); o.floating=j.value("float",false); o.compact=j.value("compact",false);
+        o.monitorCpu=j.value("cpu",false); o.monitorGpu=j.value("gpu",false);
+        o.traySpeed=j.value("tray",false); o.taskbar=j.value("taskbar",false); o.floating=j.value("float",false); o.compact=j.value("compact",false);
         o.autoGroup=j.value("groups",true); o.hideFullscreen=j.value("fullscreen",true);
         o.hidden=j.value("hidden",0u)&30; o.widths=j.value("widths",o.widths);
         for (auto& w:o.widths) w=std::clamp(w,1,10000);

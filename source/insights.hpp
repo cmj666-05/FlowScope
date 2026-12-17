@@ -18,7 +18,8 @@ struct Options {
     int64_t correction{};
     uint64_t limit{};
     unsigned burstMiB{};
-    bool quotaNotify{true}, matched{true}, traySpeed{}, floating{}, compact{}, autoGroup{true}, hideFullscreen{true};
+    bool quotaNotify{true}, matched{true}, traySpeed{}, taskbar{}, floating{}, compact{}, autoGroup{true}, hideFullscreen{true};
+    bool monitorCpu{}, monitorGpu{};
     unsigned hidden{};
     std::array<int,5> widths{38,20,14,14,14};
     std::map<std::wstring,Rule> rules;

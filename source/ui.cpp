@@ -40,6 +40,7 @@
 #include "ui_export.hpp"
 #include "ui_markdown.hpp"
 #include "ui_icon_alpha.hpp"
+#include "resource_monitor.hpp"
 
 namespace {
 
@@ -62,6 +63,7 @@ constexpr UINT_PTR downloadAnimTimerId = 3;
 constexpr UINT_PTR probeTimerId = 4;
 constexpr UINT_PTR selfUsageTimerId = 5;
 constexpr UINT_PTR trayRetryTimerId = 6;
+constexpr UINT_PTR rateWindowTimerId = 7;
 
 constexpr wchar_t windowClass[] = L"FlowScope.History.Main";
 constexpr wchar_t popupClass[] = L"FlowScope.History.Popup";
@@ -83,7 +85,7 @@ enum {
     rangeTodayId, range24hId, rangeWeekId, rangeMonthId, rangeAllId,
     planId=401, peaksId, minuteId, stopId, diagId, ctxRuleId, ctxPinId, ctxCompareId, ctxMinutesId,
     traySpeedId, overlayId, autoHideId, compactId, matchedId, groupsId, toolsGlassId, resetColsId, unselectId,
-    window1Id, window5Id, window30Id, unit0Id, unit1Id, unit2Id, colsId,
+    window1Id, window5Id, window30Id, unit0Id, unit1Id, unit2Id, taskbarId, colsId,
     historyTodayId=200, historyWeekId, historyMonthId, historyCustomId, historyClashId, historyWindowsId
 };
 
@@ -138,7 +140,7 @@ struct SelfUsageSampler {
         hasCpuSample = false;
     }
 
-    void sample() noexcept {
+    void sampleCpu() noexcept {
         if (logicalCores <= 1) {
             const DWORD active = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
             if (active > 0) {
@@ -168,6 +170,11 @@ struct SelfUsageSampler {
             hasCpuBaseline = true;
         }
 
+    }
+
+    void sample(bool cpuEnabled) noexcept {
+        if (cpuEnabled) sampleCpu();
+        else if (hasCpuBaseline) resetCpuBaseline();
         ProcessMemoryCountersEx2Abi pmc2{};
         pmc2.cb = sizeof(pmc2);
         if (K32GetProcessMemoryInfo(GetCurrentProcess(),
@@ -2452,7 +2459,7 @@ class Dashboard {
 
     // Silky 60fps spring-gliding Liquid Glass segmented capsule controls (4 groups):
     // 0 = Top Nav (实时监控|历史统计|设置), 1 = Realtime Mode (Clash|Windows),
-    // 2 = History Granularity (天|小时), 3 = History View (列表|折线|柱状).
+    // 2 = History Granularity (小时|天), 3 = History View (列表|折线|柱状).
     enum { historyRangeGroup = 5, historySourceGroup, historyFormatGroup, historyDatesGroup, kSegGroupCount };
     static constexpr int kMaxSegItems = 5;
 
@@ -2561,10 +2568,10 @@ class Dashboard {
             const int r2Y = top + 36;
             G.trackX = pad; G.trackY = r2Y; G.trackW = 110; G.trackH = 30;
             G.count = 2;
-            G.activeIdx = std::clamp(historyGranularity, 0, 1);
+            G.activeIdx = historyGranularity == 1 ? 0 : 1;
             G.visible = (tab == 1);
-            G.items[0] = {pad + 4,  r2Y + 3, 46, 24, L"天",   granDayId};
-            G.items[1] = {pad + 52, r2Y + 3, 54, 24, L"小时", granHourId};
+            G.items[0] = {pad + 4,  r2Y + 3, 54, 24, L"小时", granHourId};
+            G.items[1] = {pad + 60, r2Y + 3, 46, 24, L"天",   granDayId};
         } else if (g == 3) {
             const int r2Y = top + 36;
             G.trackX = pad + 118; G.trackY = r2Y; G.trackW = 174; G.trackH = 30;
@@ -3810,7 +3817,7 @@ class Dashboard {
         L.rightCard = {rightX,top,W-pad,bot};
         L.updAutoY = L.rightCard.top + 66;
         L.updUrlY = L.updAutoY + 34;
-        L.updActY = L.updUrlY + 53;
+        L.updActY = L.updUrlY + 32;
         L.updProgY = L.updActY + 34;
         const bool showProg = (updateFlowState == UpdateFlowState::Downloading || updateFlowState == UpdateFlowState::Applying);
         L.updNotesTop = showProg ? (L.updProgY + 26) : (L.updActY + 38);
@@ -3978,7 +3985,8 @@ class Dashboard {
         show(granDayBtn, false); show(granHourBtn, false);
         show(viewListBtn, false); show(viewLineBtn, false); show(viewBarBtn, false);
         show(exportBtn, isHi);
-        show(backBtn, isHi && historyView == 0 && drillDay != 0);
+        if (isHi && backBtn) SetWindowTextW(backBtn, showingAppUsage() ? L"← 返回排行" : L"← 返回汇总");
+        show(backBtn, isHi && historyView == 0 && (drillDay != 0 || showingAppUsage()));
         show(periodList, isHi && !detailMode && historyView == 0 && !pageLoading && !pageFailed);
         show(appList, isHi && !detailMode && historyView == 0 && !pageLoading && !pageFailed);
 
@@ -4574,11 +4582,19 @@ class Dashboard {
         r.view = historyView; r.granularity = historyGranularity;
         r.drillDay = drillDay; r.drillHour = drillHour; r.sortColumn = histSortCol; r.descending = histSortDesc;
         if (detailMode==3 && (historySpan!=0 || !r.search.empty() || drillDay)) detailMode=0;
+        if (detailMode==fs_history::resourceDetail && !enabledResources()) detailMode=0;
         r.detail=detailMode;
+        if (detailMode==fs_history::resourceDetail) r.resourceMask=enabledResources();
+        if (showingAppUsage()) {
+            r.scope.exactPath = usagePath;
+            r.scope.hourly = true;
+            if (drillDay) r.scope.first = r.scope.last = drillDay;
+            r.granularity = 1;
+        }
         if (r.detail) r.view=0;
         if (!preserveHover) detailOffset=0;
         r.matchedOnly = prefs.insights.matched;
-        r.compare = historySpan == 0 && r.search.empty() && !drillDay;
+        r.compare = historySpan == 0 && r.search.empty() && !drillDay && !showingAppUsage();
         if (r.compare) {
             SYSTEMTIME clock{}; GetLocalTime(&clock);
             r.until = clock.wHour * 60 + clock.wMinute; r.yesterday = localDay(-1);
@@ -4688,8 +4704,8 @@ class Dashboard {
         } else {
             data.scopeHint = L"所选日期范围汇总";
         }
-        data.granularityName = (historyGranularity == 0) ? L"按天" : L"按小时";
-        data.queryFilter = trimWideCopy(historyQuery);
+        data.granularityName = (selection.granularity == 0) ? L"按天" : L"按小时";
+        data.queryFilter = showingAppUsage() ? usageName : trimWideCopy(historyQuery);
         data.summaryTotal = historyDisplayTotal;
 
         data.periods.reserve(displayedPeriods.size());
@@ -4979,7 +4995,8 @@ class Dashboard {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = trayEvent;
-        nid.hIcon = appIconSmall ? appIconSmall : LoadIconW(nullptr, IDI_APPLICATION);
+        HICON temporary = currentRateIcon();
+        nid.hIcon = temporary ? temporary : (appIconSmall ? appIconSmall : LoadIconW(nullptr, IDI_APPLICATION));
         const wchar_t* tipText = lastTrayTooltip.empty() ? releaseTitle : lastTrayTooltip.c_str();
         wcsncpy(nid.szTip, tipText, std::size(nid.szTip) - 1);
         if (!trayAdded) {
@@ -4987,6 +5004,7 @@ class Dashboard {
         } else if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
             trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
         }
+        if (temporary) DestroyIcon(temporary);
         syncTrayRetryTimer(!trayAdded);
     }
 
@@ -5006,7 +5024,6 @@ class Dashboard {
         if (!hwnd) return;
         const int m = globalMode ? 1 : 0;
         const double sec = lastSeconds[m] > 0.05 ? lastSeconds[m] : kDefaultIntervalSec;
-        syncOverlay();
         std::wstring tip = std::wstring(L"FlowScope · ") + (m == 0 ? L"代理" : L"Windows") +
             L"\n↓ " + units(double(liveBytes[m].down) / sec, true) +
             L"  ↑ " + units(double(liveBytes[m].up) / sec, true);
@@ -5025,7 +5042,7 @@ class Dashboard {
         nid.hWnd = hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_TIP|NIF_ICON;
-        HICON temporary=prefs.insights.traySpeed ? rateIcon(liveBytes[m].down/sec,liveBytes[m].up/sec) : nullptr;
+        HICON temporary=currentRateIcon();
         nid.hIcon=temporary?temporary:(appIconSmall?appIconSmall:LoadIconW(nullptr,IDI_APPLICATION));
         wcsncpy(nid.szTip, tip.c_str(), std::size(nid.szTip) - 1);
         if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
@@ -5058,7 +5075,7 @@ class Dashboard {
         capDown = -1;
         footerHoverPill = -1;
         if (wasHiddenOrMin) selfUsage.resetCpuBaseline();
-        selfUsage.sample();
+        selfUsage.sample(prefs.insights.monitorCpu && !pauseFlag);
         syncSelfUsageTimer(true);
         if (popup && IsWindowVisible(popup)) ShowWindow(popup, SW_HIDE);
         if (targetTab >= 0 && targetTab != tab) switchTab(targetTab);
@@ -5290,7 +5307,7 @@ class Dashboard {
     }
 
     std::wstring footerMetricTooltip(int pillIdx) const {
-        if (pillIdx == 0) {
+        if (pillIdx == 0 && prefs.insights.monitorCpu) {
             std::wstring tip = L"FlowScope 自身 CPU 占用：" + formatCpuPercent(selfUsage.cpuPercent);
             tip += L"\n系统逻辑核心：" + std::to_wstring(selfUsage.logicalCores) + L" 核";
             if (tab == 0) {
@@ -5388,7 +5405,7 @@ class Dashboard {
             const double cpuFill = std::clamp(std::sqrt(std::max(0.0, cpuPct) / 30.0), 0.0, 1.0);
             const double memFill = std::clamp(std::sqrt(std::max(0.0, memMB) / 320.0), 0.0, 1.0);
 
-            const std::wstring cpuText = formatCpuPercent(cpuPct);
+            const std::wstring cpuText = selfUsage.hasCpuSample ? formatCpuPercent(cpuPct) : L"—";
             const std::wstring memText = formatMemSize(memBytes);
 
             auto drawMetricPill = [&](int rx, bool isCpu, const std::wstring& label, int lblW,
@@ -5473,9 +5490,11 @@ class Dashboard {
                 const int memLeft = drawMetricPill(rightBound, false, L"内存", cachedMemLblW, memText, 50,
                                                    memFill, memCol, memMB >= 120.0, footerHoverPill == 1, footerMemRect);
                 rightBound = memLeft - 8;
-                const int cpuLeft = drawMetricPill(rightBound, true, L"CPU", cachedCpuLblW, cpuText, 34,
-                                                   cpuFill, cpuCol, cpuPct >= 5.0, footerHoverPill == 0, footerCpuRect);
-                rightBound = cpuLeft - 10;
+                if (prefs.insights.monitorCpu) {
+                    const int cpuLeft = drawMetricPill(rightBound, true, L"CPU", cachedCpuLblW, cpuText, 34,
+                                                       cpuFill, cpuCol, cpuPct >= 5.0, footerHoverPill == 0, footerCpuRect);
+                    rightBound = cpuLeft - 10;
+                }
             }
         }
 
@@ -5595,7 +5614,7 @@ class Dashboard {
             s.txt(metaFont, T.inkMuted, L"下载", pad + 12 + thirdW, c2Y + 8, thirdW, 16);
             s.txt(numFont, T.inkPrimary, units(double(total.down)), pad + 12 + thirdW, c2Y + 26, thirdW, 22);
             const bool showProxy = m == 0 && monitorRange == 0;
-            const wchar_t* thirdTitle = showProxy ? (shownProxy.partial?L"代理（部分）":hasEstimate?(hasApi?L"代理（混合）":L"代理（估算）"):L"代理") : L"合计";
+            const wchar_t* thirdTitle = showProxy ? (shownProxy.partial ? L"代理（部分）" : hasEstimate && hasApi ? L"代理（混合）" : L"代理") : L"合计";
             const uint64_t thirdVal = showProxy ? shownProxy.bytes.total() : total.total();
             s.txt(metaFont, T.inkMuted, thirdTitle, pad + 12 + thirdW * 2, c2Y + 8, thirdW, 16);
             s.txt(numFont, T.accentBlue, units(double(thirdVal)), pad + 12 + thirdW * 2, c2Y + 26, thirdW, 22);
@@ -6420,7 +6439,7 @@ class Dashboard {
             const int k2X = pad + kpiW + kpiGap;
             s.card(k2X, kpiY, kpiW, kpiH, 10.f);
             s.dot(float(k2X + 16), float(kpiY + 16), 3.5f, T.downColor);
-            const bool showCompare = historySpan == 0 && historyQuery.empty() && drillDay == 0;
+            const bool showCompare = historySpan == 0 && historyQuery.empty() && drillDay == 0 && !showingAppUsage();
             s.txt(metaFont, T.inkMuted, showCompare ? L"今日下载" : L"区间下载", k2X + 24, kpiY + 8, kpiW - 36, 16);
             if (showCompare) {
                 comparisonRect = {k2X, kpiY, k2X+kpiW, kpiY+kpiH};
@@ -6457,8 +6476,10 @@ class Dashboard {
             const std::wstring appTitle = (drillDay != 0)
                 ? (L"应用排行 · " + (drillHour >= 0 ? dateHourLabel(drillDay, drillHour) : dateLabel(drillDay)))
                 : L"应用流量排行";
-            s.txt(boldFont, T.inkPrimary, appTitle, rightX + 14, bodyTop + 6, rightW - 96, 22);
-            s.txt(metaFont, T.inkFaint, L"右键操作", rightX + rightW - 76, bodyTop + 7, 64, 20, DT_RIGHT);
+            const int hintW = rightW >= 420 ? 146 : 82;
+            s.txt(boldFont, T.inkPrimary, appTitle, rightX + 14, bodyTop + 6, rightW - hintW - 32, 22);
+            s.txt(metaFont, T.inkMuted, rightW >= 420 ? L"双击查看明细  ·  右键操作" : L"双击查看明细",
+                  rightX + rightW - hintW - 12, bodyTop + 7, hintW, 20, DT_RIGHT);
         } else {
             paintHistoryChart(s, pad, bodyTop, W - pad * 2, bodyH);
         }
@@ -6525,11 +6546,10 @@ class Dashboard {
         s.line(rx, S.rightCard.top + 62, S.rightCard.right - 14, S.rightCard.top + 62, T.dividerCol);
 
         s.txt(metaFont, T.inkPrimary, L"启动时自动检查更新", rx, S.updAutoY, rw - 52, 26);
-        s.txt(metaFont,T.inkSecondary,L"直连",rx,S.updUrlY,54,21);
-        s.txt(metaFont,T.inkPrimary,L"flow.cmjjj.com/flowscope",rx+60,S.updUrlY,rw-60,21);
-        s.txt(metaFont,T.inkSecondary,L"GitHub",rx,S.updUrlY+22,58,21);
-        s.txt(metaFont,T.inkPrimary,L"github.com/cmj666-05/FlowScope",rx+60,S.updUrlY+22,rw-60,21);
-        if (rw>=480) s.txt(metaFont,T.inkMuted,L"下载时自动选择低延迟线路",rx+rw-190,S.updUrlY,190,21,DT_RIGHT);
+        s.txt(metaFont, T.inkSecondary, L"更新来源", rx, S.updUrlY, 60, 21);
+        s.txt(boldFont, T.inkPrimary, L"直连  /  GitHub", rx + 68, S.updUrlY, 116, 21);
+        s.txt(metaFont, T.inkMuted, rw >= 360 ? L"下载时自动选择低延迟线路" : L"自动选线",
+              rx + 184, S.updUrlY, std::max(0, rw - 184), 21, DT_RIGHT);
 
         // Progress bar during download/apply
         if (updateFlowState == UpdateFlowState::Downloading || updateFlowState == UpdateFlowState::Applying) {
@@ -7269,7 +7289,8 @@ class Dashboard {
             AppendMenuW(menu, MF_STRING | (!globalMode ? MF_CHECKED : 0), trayClashId, L"代理流量模式");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu,MF_STRING,stopId,pauseFlag?L"恢复采集":L"停止采集（停止记账）");
-        AppendMenuW(menu,MF_STRING|(prefs.insights.floating?MF_CHECKED:0),overlayId,L"桌面悬浮窗");
+        AppendMenuW(menu,MF_STRING|(prefs.insights.taskbar?MF_CHECKED:0),taskbarId,L"显示任务栏窗口");
+        AppendMenuW(menu,MF_STRING|(prefs.insights.floating?MF_CHECKED:0),overlayId,L"显示主悬浮窗");
         AppendMenuW(menu, MF_STRING, trayCheckUpdateId, L"检查更新");
         AppendMenuW(menu, MF_STRING, traySettingsId, L"设置");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -8124,6 +8145,7 @@ class Dashboard {
                 rebuildRealtimeRows();
                 InvalidateRect(hwnd, nullptr, FALSE);
             } else if (tab == 1) {
+                if (showingAppUsage()) detailMode = 0;
                 exactHistoryPath.clear();
                 historyQuery = buf;
                 getHistory(false);
@@ -8251,6 +8273,7 @@ class Dashboard {
             triggerSegAnim(historyFormatGroup);
             break;
         case backId:
+            if (showingAppUsage()) { selectDetail(0); break; }
             drillDay = 0; drillHour = -1;
             getHistory(false);
             break;
@@ -8417,6 +8440,15 @@ class Dashboard {
                 drillHour = displayedPeriods[size_t(act->iItem)].hour;
                 getHistory(false);
             }
+            return 0;
+        }
+        if (nm->idFrom == appsId && nm->code == NM_DBLCLK) {
+            openUsageRow(reinterpret_cast<const NMITEMACTIVATE*>(nm)->iItem);
+            return 0;
+        }
+        if (nm->idFrom == appsId && nm->code == LVN_KEYDOWN &&
+            reinterpret_cast<const NMLVKEYDOWN*>(nm)->wVKey == VK_RETURN) {
+            openUsageRow(ListView_GetNextItem(appList, -1, LVNI_SELECTED));
             return 0;
         }
         if (nm->idFrom == appsId && nm->code == LVN_COLUMNCLICK) {
@@ -8742,6 +8774,8 @@ class Dashboard {
         vsyncThread_ = std::thread(&Dashboard::vsyncLoop, this);
 
         SetTimer(hwnd, flushTimerId, 5000, nullptr);
+        syncResourceMonitor();
+        syncOverlay();
         if (!probePath.empty()) {
             SetTimer(hwnd, probeTimerId, 1500, nullptr);
         } else if (prefs.autoCheckUpdates) {
@@ -8753,7 +8787,7 @@ class Dashboard {
             syncSelfUsageTimer(false);
             trimIdleMemory();
         } else {
-            selfUsage.sample();
+            selfUsage.sample(prefs.insights.monitorCpu && !pauseFlag);
             syncSelfUsageTimer(true);
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
@@ -8792,7 +8826,9 @@ class Dashboard {
     void shutdown() {
         if (shutDown_) return;
         shutDown_ = true;
+        resourceMonitor.shutdown();
         KillTimer(hwnd, flushTimerId);
+        KillTimer(hwnd, rateWindowTimerId);
         syncSelfUsageTimer(false);
         syncTrayRetryTimer(false);
         KillTimer(hwnd, autoUpdateTimerId);
@@ -8838,7 +8874,8 @@ class Dashboard {
         if (iconThread_.joinable()) iconThread_.join();
 
         removeTray();
-        if (overlay) { DestroyWindow(overlay); overlay=nullptr; }
+        if (floatingPanel.window) DestroyWindow(floatingPanel.window);
+        if (taskbarPanel.window) DestroyWindow(taskbarPanel.window);
         if (popup) { DestroyWindow(popup); popup = nullptr; }
         if (tooltip) { DestroyWindow(tooltip); tooltip = nullptr; }
         rtIconCache.clear();
@@ -8860,6 +8897,7 @@ class Dashboard {
 
     LRESULT message(UINT msg, WPARAM wp, LPARAM lp) {
         if (taskbarMsg && msg == taskbarMsg) {
+            if (prefs.insights.taskbar) syncOverlay();
             trayAdded = false;
             syncTray();
             return 0;
@@ -8966,7 +9004,7 @@ class Dashboard {
             } else {
                 if (!selfUsageTimerRunning && IsWindowVisible(hwnd)) {
                     selfUsage.resetCpuBaseline();
-                    selfUsage.sample();
+                    selfUsage.sample(prefs.insights.monitorCpu && !pauseFlag);
                     syncSelfUsageTimer(true);
                 }
                 if (IsWindowVisible(hwnd) && tab == 1 && !requestedPage) getHistory();
@@ -9103,9 +9141,10 @@ class Dashboard {
             onKeyDown(wp);
             return 0;
         case WM_TIMER:
-            if (wp == flushTimerId) {
+            if (wp == rateWindowTimerId) {
+                if (!shutDown_) rateTimerTick();
+            } else if (wp == flushTimerId) {
                 checkLocalDay();
-                if (prefs.insights.floating && pauseFlag) syncOverlay();
                 if (!trayAdded) syncTray();
                 if (tab == 1 && IsWindowVisible(hwnd) && !IsIconic(hwnd) && dateRange().second >= localDay()) {
                     getHistory(true);
@@ -9121,7 +9160,7 @@ class Dashboard {
                     syncSelfUsageTimer(false);
                     return 0;
                 }
-                selfUsage.sample();
+                selfUsage.sample(prefs.insights.monitorCpu && !pauseFlag);
                 invalidateFooter();
                 if (footerHoverPill >= 0) {
                     showFooterMetricTooltip(footerHoverPill);

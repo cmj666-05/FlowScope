@@ -140,6 +140,8 @@ struct History::State {
             "down INTEGER NOT NULL,PRIMARY KEY(day,source)) WITHOUT ROWID;"
             "CREATE TABLE IF NOT EXISTS peak(mode INTEGER NOT NULL,day INTEGER NOT NULL,minute INTEGER NOT NULL,second INTEGER NOT NULL,"
             "app TEXT NOT NULL,up INTEGER NOT NULL,down INTEGER NOT NULL,top INTEGER NOT NULL,PRIMARY KEY(mode,day,minute)) WITHOUT ROWID;"
+            "CREATE TABLE IF NOT EXISTS resource_minute(day INTEGER NOT NULL,minute INTEGER NOT NULL,kind INTEGER NOT NULL,"
+            "total INTEGER NOT NULL,samples INTEGER NOT NULL,peak INTEGER NOT NULL,PRIMARY KEY(day,minute,kind)) WITHOUT ROWID;"
             "CREATE TABLE IF NOT EXISTS daily_proxy(day INTEGER PRIMARY KEY,up INTEGER NOT NULL,down INTEGER NOT NULL,partial INTEGER NOT NULL);"
             "INSERT OR IGNORE INTO daily_proxy SELECT day,0,0,1 FROM usage WHERE mode=0 ORDER BY day DESC LIMIT 1;");
         if (!healthy) {
@@ -188,7 +190,7 @@ ProxyUsage History::dailyProxy(int day) {
 }
 
 bool History::write(const Batches& values, const std::vector<DownloadMinute>& minutes, const ProxyByDay& proxy, const MinuteBatches& recent, const ExtraBatch& extra) {
-    if (values.empty() && minutes.empty() && proxy.empty() && recent.empty() && extra.sources.empty() && extra.peaks.empty()) return true;
+    if (values.empty() && minutes.empty() && proxy.empty() && recent.empty() && extra.sources.empty() && extra.peaks.empty() && extra.resources.empty()) return true;
     std::lock_guard<std::mutex> lock(db->mutex);
     if (!db->healthy) return false;
     if (!db->run("BEGIN IMMEDIATE")) {
@@ -225,6 +227,17 @@ bool History::write(const Batches& values, const std::vector<DownloadMinute>& mi
         for (const auto& [key,b] : extra.sources) {
             ok=q.q && q.set(1,key.first) && q.set(2,int(key.second)) && q.set(3,b.up) && q.set(4,b.down) &&
                 db->step(q.q)==101 && db->reset(q.q)==0;
+            if (!ok) break;
+        }
+    }
+    if (ok && !extra.resources.empty()) {
+        State::Query insert(*db,L"INSERT INTO resource_minute VALUES(?1,?2,?3,?4,?5,?6) "
+            L"ON CONFLICT(day,minute,kind) DO UPDATE SET total=total+excluded.total,"
+            L"samples=samples+excluded.samples,peak=MAX(peak,excluded.peak)");
+        for (const auto& [k,b] : extra.resources) {
+            ok = insert.q && insert.set(1,k.day) && insert.set(2,k.minute) && insert.set(3,k.kind) &&
+                 insert.set(4,I64(b.sum)) && insert.set(5,I64(b.samples)) && insert.set(6,b.peak) &&
+                 db->step(insert.q)==101 && db->reset(insert.q)==0;
             if (!ok) break;
         }
     }
@@ -289,6 +302,7 @@ bool History::pruneMinutes(int firstDay,int recentFrom,int peaksFrom) {
     };
     return prune(L"DELETE FROM download_minute WHERE mode IN (0,1) AND day<?1",firstDay) &&
         prune(L"DELETE FROM recent_usage WHERE mode IN (0,1) AND day<?1",recentFrom?recentFrom:firstDay) &&
+        prune(L"DELETE FROM resource_minute WHERE day<?1",recentFrom?recentFrom:firstDay) &&
         prune(L"DELETE FROM peak WHERE mode IN (0,1) AND day<?1",peaksFrom?peaksFrom:firstDay);
 }
 
@@ -327,8 +341,10 @@ bool History::prune(int before) {
     // Use mode IN (0, 1) prefix so SQLite uses PRIMARY KEY(mode,day,hour,app) index seek.
     State::Query q(*db, L"DELETE FROM usage WHERE mode IN (0, 1) AND day < ?1");
     State::Query proxy(*db, L"DELETE FROM daily_proxy WHERE day < ?1");
+    State::Query resources(*db,L"DELETE FROM resource_minute WHERE day<?1");
     State::Query origin(*db,L"DELETE FROM proxy_origin WHERE day<?1");
-    if (origin.q && origin.set(1,before) && db->step(origin.q)==101 && q.q && q.set(1, before) && db->step(q.q) == 101 &&
+    if (resources.q && resources.set(1,before) && db->step(resources.q)==101 &&
+        origin.q && origin.set(1,before) && db->step(origin.q)==101 && q.q && q.set(1, before) && db->step(q.q) == 101 &&
         proxy.q && proxy.set(1, before) && db->step(proxy.q) == 101) {
         db->lastError.clear();
         return true;
@@ -488,6 +504,20 @@ std::vector<SlotUsage> History::minuteSeries(int mode,int day,const std::wstring
     if (!q.q || !q.set(1,mode) || !q.set(2,day) || db->bindText(q.q,3,path.c_str(),-1,nullptr)!=0) return {};
     while (db->step(q.q)==100) out.push_back({day,int(db->getInt(q.q,0)),path,
         {uint64_t(db->getInt(q.q,1)),uint64_t(db->getInt(q.q,2))}});
+    return out;
+}
+
+ResourceMinutes History::resourceMinutes(int first,int last,unsigned mask) {
+    ResourceMinutes out;
+    if (!mask) return out;
+    std::lock_guard guard(db->mutex);
+    State::Query q(*db,L"SELECT day,minute,kind,total,samples,peak FROM resource_minute "
+        L"WHERE day BETWEEN ?1 AND ?2 AND ((1 << kind) & ?3) != 0 AND samples>0 ORDER BY day,minute,kind");
+    if (!q.q || !q.set(1,first) || !q.set(2,last) || !q.set(3,mask)) return {};
+    while (db->step(q.q)==100) {
+        ResourceMinute key{int(db->getInt(q.q,0)),int(db->getInt(q.q,1)),int(db->getInt(q.q,2))};
+        out[key]={uint64_t(db->getInt(q.q,3)),uint64_t(db->getInt(q.q,4)),int(db->getInt(q.q,5))};
+    }
     return out;
 }
 
