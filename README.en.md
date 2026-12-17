@@ -1,6 +1,6 @@
 <h1 align="center">FlowScope</h1>
 
-<p align="center">Native traffic monitoring for Windows with live rates, per-app rankings and usage history.</p>
+<p align="center">A native Windows traffic monitor with <strong>very low CPU and memory usage</strong>. Track live speeds, top apps and usage history.</p>
 <p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
 <p align="center">
@@ -18,6 +18,8 @@
 ![FlowScope’s live dashboard in the glass theme, showing transfer rates and per-app traffic](docs/images/home-glass.png)
 
 *Traffic in this screenshot comes from a local demo feed.*
+
+**Built to run in the background.** FlowScope uses C++ and the native Win32 interface. When minimized or sent to the system tray, it stops ranking and scrolling animations and frees graphics buffers while continuing to track traffic by app. The bottom of the main window shows FlowScope’s own CPU and memory usage in real time.
 
 ## Quick start
 

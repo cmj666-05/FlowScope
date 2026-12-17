@@ -1,6 +1,6 @@
 <h1 align="center">FlowScope</h1>
 
-<p align="center">Windows 原生流量监控，实时查看网速、应用排行和历史用量。</p>
+<p align="center"><strong>极低占用</strong>的 Windows 原生流量监控工具，实时查看网速、应用排行和历史用量。</p>
 <p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
 <p align="center">
@@ -18,6 +18,8 @@
 ![FlowScope 实时监控首页，玻璃主题下的网速曲线和应用排行](docs/images/home-glass.png)
 
 *截图中的流量来自本地演示数据。*
+
+**适合常驻后台。** FlowScope 采用 C++ 和原生 Win32 界面。最小化或收进托盘后，程序会停止排行和滚动动画，释放绘图缓存，继续按应用统计流量。主窗口底部可实时查看 FlowScope 自身的 CPU 和内存占用。
 
 ## 快速开始
 
