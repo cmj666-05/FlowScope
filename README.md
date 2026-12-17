@@ -6,8 +6,6 @@
 <p align="center">
   <a href="https://github.com/cmj666-05/FlowScope/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/cmj666-05/FlowScope?label=FlowScope&amp;color=18794e"></a>
   <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4">
-  <a href="https://github.com/cmj666-05/FlowScope/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/cmj666-05/FlowScope?style=flat"></a>
-  <a href="https://github.com/cmj666-05/FlowScope/releases"><img alt="GitHub downloads" src="https://img.shields.io/github/downloads/cmj666-05/FlowScope/total?label=GitHub%20downloads"></a>
 </p>
 
 <p align="center">
