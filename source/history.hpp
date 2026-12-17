@@ -44,6 +44,10 @@ class MinuteCoverage {
 public:
     std::optional<DownloadMinute> observe(int day, int minute, int mode, uint64_t wallMs,
             uint64_t tickMs, bool live, const Tally& bytes, bool coverageComplete = true) {
+        // Delayed ETW buckets still update hourly/minute totals. They cannot
+        // move a comparison window backwards after it has already closed.
+        if (lastWall && wallMs < lastWall && lastWall - wallMs <= 60000 && tickMs >= lastTick)
+            return {};
         const bool continuous = lastWall && wallMs >= lastWall && wallMs - lastWall <= 5000 &&
             tickMs >= lastTick && tickMs - lastTick <= 5000 && live && coverageComplete;
         const bool rollover = open.day != day || open.minute != minute;

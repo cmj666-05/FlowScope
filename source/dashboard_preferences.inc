@@ -1,6 +1,6 @@
     // One layout model drives painting, native edit placement and mouse hit testing.
     int settingsPage{}, hoverSection{-1};
-    enum : int { notifyQuotaId=601, savePlanId, saveBurstId, unitChoiceId, sortChoiceId, columnsChoiceId, resetLayoutId };
+    enum : int { notifyQuotaId=601, savePlanId, saveBurstId, unitChoiceId, sortChoiceId, columnsChoiceId, resetLayoutId, proxyEnabledId };
     std::array<HWND,6> planEdits{};
     std::vector<HWND> preferenceControls;
     inline static constexpr const wchar_t* sections[]{L"常规设置",L"外观与显示",L"应用排行",L"采集设置",L"流量套餐",L"通知与提醒",L"托盘与悬浮窗",L"软件更新"};
@@ -66,7 +66,7 @@
         SetDlgItemTextW(hwnd,2201,decimal(o.limit/1e9,3).c_str());
         SetDlgItemInt(hwnd,2202,o.resetDay,FALSE); SetDlgItemInt(hwnd,2203,o.cycleDays,FALSE);
         SetDlgItemInt(hwnd,2204,o.anchor?o.anchor:localDay(),FALSE); SetDlgItemInt(hwnd,2206,o.burstMiB,FALSE);
-        for (int id:{int(traySpeedId),int(overlayId),int(autoHideId),int(compactId),int(groupsId),int(notifyQuotaId)})
+        for (int id:{int(traySpeedId),int(overlayId),int(autoHideId),int(compactId),int(groupsId),int(notifyQuotaId),int(proxyEnabledId)})
             preferenceControls.push_back(makeBtn(L"",id));
         preferenceControls.push_back(makeBtn(L"保存套餐",savePlanId));
         preferenceControls.push_back(makeBtn(L"保存阈值",saveBurstId));
@@ -82,6 +82,7 @@
         case autoHideId:return o.hideFullscreen;
         case compactId:return o.compact;
         case groupsId:return o.autoGroup;
+        case proxyEnabledId:return prefs.proxyEnabled;
         case notifyQuotaId:return o.quotaNotify;
         default:return {};
         }
@@ -100,7 +101,7 @@
         for (int i=0;i<6;++i) show(planEdits[i],page==(i==5?5:4));
         for (auto c:preferenceControls) {
             int id=GetDlgCtrlID(c);
-            const int owner=(id==diagId || id==stopId)?3:id==savePlanId?4:(id==saveBurstId||id==notifyQuotaId)?5:
+            const int owner=(id==diagId || id==stopId || id==proxyEnabledId)?3:id==savePlanId?4:(id==saveBurstId||id==notifyQuotaId)?5:
                 (id==compactId||id==groupsId||id==resetLayoutId)?2:6;
             show(c,page==owner);
         }
@@ -138,6 +139,7 @@
         }
         if (settingsPage==3) {
             const int y=l.split+10;
+            place(GetDlgItem(hwnd,proxyEnabledId),l.right-42,y+8,42,22);
             place(clashEndpointBox,l.x+94,y+43,l.right-l.x-102,18);
             place(clashSecretBox,l.x+94,y+75,l.right-l.x-102,18);
             place(saveClashBtn,l.right-84,y+103,84,26); place(resetClashBtn,l.right-176,y+103,84,26);
@@ -179,6 +181,18 @@
         if (code!=BN_CLICKED) return false;
         auto& o=prefs.insights;
         if (id==savePlanId || id==saveBurstId) { savePlanFields(id==saveBurstId); return true; }
+        if (id==proxyEnabledId) {
+            prefs.proxyEnabled=!prefs.proxyEnabled;
+            if (saveSettings(false,false,prefs.proxyEnabled?L"已开启代理流量":L"已关闭代理流量，保留历史记录")) {
+                applyProxySetting();
+                if (!prefs.proxyEnabled && !globalMode) onCommand(windowsId,BN_CLICKED);
+                snapSegAnim(1);
+                releaseRtStaticCache();
+                updateTrayTooltip();
+            } else prefs.proxyEnabled=!prefs.proxyEnabled;
+            RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+            return true;
+        }
         if (id==notifyQuotaId) o.quotaNotify=!o.quotaNotify;
         else if (id==resetLayoutId) { o.hidden=0; o.widths=insights::Options{}.widths; }
         else return false;
@@ -224,8 +238,8 @@
         if (settingsPage==3) {
             const int y=l.split+10;
             s.card(l.x-20,y,width+40,l.bottom-y,12.f);
-            s.txt(titleFont,t.inkPrimary,L"代理接口",l.x,y+8,120,22);
-            s.txt(metaFont,t.inkMuted,L"留空自动识别代理",l.x+130,y+8,width-130,22,DT_RIGHT);
+            s.txt(titleFont,t.inkPrimary,L"启用代理流量",l.x,y+8,120,22);
+            s.txt(metaFont,t.inkMuted,prefs.proxyEnabled?L"接口留空时自动识别":L"已关闭，保留历史记录",l.x+120,y+8,width-178,22,DT_RIGHT);
             for (int j=0;j<2;++j) {
                 const int top=y+39+j*32;
                 s.txt(metaFont,t.inkSecondary,j?L"密钥":L"接口地址",l.x,top,78,26);

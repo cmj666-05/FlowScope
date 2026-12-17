@@ -11,6 +11,10 @@
 inline constexpr wchar_t kAppVersion[] = FLOWSCOPE_VERSION_WSTR;
 inline constexpr wchar_t kDefaultUpdateSourceUrl[] = L"https://flow.cmjjj.com/flowscope/latest.json";
 
+inline constexpr wchar_t kGitHubUpdateSourceUrl[] = L"https://api.github.com/repos/cmj666-05/FlowScope/releases/latest";
+inline constexpr wchar_t kDirectReleaseBase[] = L"https://flow.cmjjj.com/flowscope/";
+inline constexpr wchar_t kGitHubReleaseBase[] = L"https://github.com/cmj666-05/FlowScope/releases/download/v";
+
 enum class UpdateStatus {
     NotConfigured,
     UpToDate,
@@ -52,6 +56,7 @@ struct UpdateCheckResult {
     std::wstring releaseName;   // Human-readable release title.
     std::wstring releaseNotes;  // Changelog / release body text.
     std::wstring downloadUrl;   // Validated http(s):// asset or download URL (falls back to pageUrl).
+    std::wstring alternateUrl; // Same official release, same SHA-256 only.
     std::wstring pageUrl;       // Validated http(s):// release page URL.
     std::wstring sha256;        // Optional lowercase 64-hex SHA-256 from manifest (empty if absent/invalid).
     std::wstring publishedAt;   // Publication date/time (ISO-8601 YYYY-MM-DDT... normalized to YYYY-MM-DD).
@@ -75,6 +80,7 @@ struct UpdateDownloadResult {
     int httpStatus{};
     std::wstring message;      // Concise Chinese user-facing status message.
     std::wstring errorDetail;  // Technical details for diagnostics/troubleshooting.
+    bool usedAlternate{};
     bool signatureVerified{};  // True if Authenticode signature passed WinVerifyTrust.
     std::wstring signerName;   // Optional signer display name when signatureVerified is true.
 };
@@ -189,6 +195,10 @@ UpdateCheckResult checkForUpdatesIsolated(
     const std::atomic<bool>* cancel = nullptr,
     int timeoutMs = 10000);
 
+// Compare official stable release metadata before considering download latency.
+UpdateCheckResult chooseOfficialRelease(UpdateCheckResult direct, UpdateCheckResult github);
+UpdateCheckResult checkOfficialUpdates(const std::atomic<bool>* cancel = nullptr);
+
 // Subprocess-isolated streaming download + SHA-256 + PE64 verification: runs WinHTTP and BCrypt inside
 // a short-lived CREATE_NO_WINDOW child, streaming progress over an anonymous pipe. Cancelling terminates
 // the child promptly and cleans its announced temp staging directory.
@@ -197,7 +207,8 @@ UpdateDownloadResult downloadUpdatePackageIsolated(
     const std::wstring& expectedSha256,
     const DownloadProgressCallback& onProgress,
     const std::atomic<bool>* cancel = nullptr,
-    int timeoutMs = 15000);
+    int timeoutMs = 15000,
+    const std::wstring& alternateUrl = {});
 
 // Best-effort cleanup of leftover %TEMP%\FlowScope-update-* directories from prior updates.
 void cleanupStaleUpdateDirs();

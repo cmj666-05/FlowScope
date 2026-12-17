@@ -10,10 +10,10 @@ struct Preferences {
     int retention{90};
     bool elevateOnLaunch{true};
     bool autoCheckUpdates{true};
-    std::wstring updateSourceUrl{kDefaultUpdateSourceUrl};
     std::wstring skippedVersion;
     std::wstring clashEndpoint;
     std::wstring clashSecret;
+    bool proxyEnabled{};
     bool etwExcludeLoopback{true};
     int themeMode{0};
     bool glassMode{true};

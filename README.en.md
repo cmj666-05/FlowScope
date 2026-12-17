@@ -1,8 +1,21 @@
-# FlowScope
+<h1 align="center">FlowScope</h1>
 
-[简体中文](README.md) · **English**
+<p align="center">Native traffic monitoring for Windows with live rates, per-app rankings and usage history.</p>
+<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
 
-FlowScope is a native network traffic monitor for Windows 10 and 11 (x64). Live transfer rates and per-app usage share one screen. When a download spikes, hover over the chart to see which three apps used the most bandwidth at that moment.
+<p align="center">
+  <a href="https://github.com/cmj666-05/FlowScope/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/cmj666-05/FlowScope?label=FlowScope&amp;color=18794e"></a>
+  <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4">
+  <a href="https://github.com/cmj666-05/FlowScope/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/cmj666-05/FlowScope?style=flat"></a>
+  <a href="https://github.com/cmj666-05/FlowScope/releases"><img alt="GitHub downloads" src="https://img.shields.io/github/downloads/cmj666-05/FlowScope/total?label=GitHub%20downloads"></a>
+</p>
+
+<p align="center">
+  <a href="https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe">Direct download</a> ·
+  <a href="https://github.com/cmj666-05/FlowScope/releases/download/v1.5.1/FlowScope-v1.5.1.exe">GitHub download</a> ·
+  <a href="docs/CHANGELOG-v1.5.1.md">Release notes</a> ·
+  <a href="https://github.com/cmj666-05/FlowScope/issues">Report an issue</a>
+</p>
 
 ![FlowScope’s live dashboard in the glass theme, showing transfer rates and per-app traffic](docs/images/home-glass.png)
 
@@ -10,8 +23,9 @@ FlowScope is a native network traffic monitor for Windows 10 and 11 (x64). Live 
 
 ## Quick start
 
-1. Download [FlowScope v1.5.0](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.0.exe) and double-click it to run. The [update manifest](https://flow.cmjjj.com/flowscope/latest.json) lists the version and SHA-256 digest.
-2. The interface is in Simplified Chinese. On the Live Monitor tab (实时监控), select a source. FlowScope tracks the two sources separately.
+1. Download [FlowScope v1.5.1](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe) and double-click it to run. The [update manifest](https://flow.cmjjj.com/flowscope/latest.json) lists the version and SHA-256 digest.
+2. Windows global monitoring is selected by default. Run as administrator. To track proxy traffic separately, open Settings → Collection (设置 → 采集设置) and enable 启用代理流量. Turning it off stops proxy detection and accounting while keeping history and connection settings.
+3. Open Settings → Software updates (设置 → 软件更新) to check for releases. The updater compares the two download routes when they offer the same version and SHA-256 hash. The first route to return executable data is tried first.
 
 | Source | What it measures | Setup |
 | --- | --- | --- |
@@ -44,8 +58,8 @@ The script checks traffic attribution, collection, history, updates, and Markdow
 
 FlowScope uses nlohmann/json v3.12.0 for JSON parsing. [Third-party MIT license](source/vendor/LICENSE.MIT)
 
-## [Stable release v1.5.0](docs/CHANGELOG-v1.5.0.md)
+## [Stable release v1.5.1](docs/CHANGELOG-v1.5.1.md)
 
 Switch between 1, 5, or 30 minutes in the live graph and click the status line for collection details. History has separate views for application usage, peaks, minute trends and yesterday’s comparison. Export uses the interval summary. Settings groups appearance, rankings, collection, quotas, alerts, tray features and software updates in the sidebar. Click a row to focus its graph, Ctrl-click another for a combined-rate comparison, or double-click for hourly history. Right-click a heading to hide columns, drag a divider to resize, or right-click an app to pin it, set a label, group, or daily alert. Pausing the display keeps accounting active. Stop collection under Settings → Collection or in the tray menu.
 
-Minute totals are retained for 7 days and the fastest combined sample per minute for 30 days. Plans support a monthly reset or a fixed number of days, current-cycle corrections, 80/90/100 percent alerts and an estimated remaining duration. The dual-speed icon and floating window are opt-in. The settings file migrates the proxy secret to current-user Windows DPAPI on startup. Use a separate `--data-dir` for trial runs. The previous release cannot read the new secret format.
+Minute totals are retained for 7 days and the fastest combined sample per minute for 30 days. Plans support a monthly reset or a fixed number of days, current-cycle corrections, 80/90/100 percent alerts and an estimated remaining duration. The dual-speed icon and floating window are opt-in. The settings file migrates the proxy secret to current-user Windows DPAPI on startup. Use a separate `--data-dir` for trial runs. Versions before 1.5.0 cannot read the protected secret format.

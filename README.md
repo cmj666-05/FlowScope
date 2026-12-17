@@ -1,8 +1,21 @@
-# FlowScope
+<h1 align="center">FlowScope</h1>
 
-**简体中文** · [English](README.en.md)
+<p align="center">Windows 原生流量监控，实时查看网速、应用排行和历史用量。</p>
+<p align="center"><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
 
-FlowScope 是一款适用于 Windows 10/11 x64 的原生流量监控工具。实时网速和应用排行在同一屏显示。遇到下载峰值，把鼠标移到曲线上，就能看到那一刻用量最高的三个应用。
+<p align="center">
+  <a href="https://github.com/cmj666-05/FlowScope/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/cmj666-05/FlowScope?label=FlowScope&amp;color=18794e"></a>
+  <img alt="Windows 10 and 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078d4">
+  <a href="https://github.com/cmj666-05/FlowScope/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/cmj666-05/FlowScope?style=flat"></a>
+  <a href="https://github.com/cmj666-05/FlowScope/releases"><img alt="GitHub downloads" src="https://img.shields.io/github/downloads/cmj666-05/FlowScope/total?label=GitHub%20downloads"></a>
+</p>
+
+<p align="center">
+  <a href="https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe">直连下载</a> ·
+  <a href="https://github.com/cmj666-05/FlowScope/releases/download/v1.5.1/FlowScope-v1.5.1.exe">GitHub 下载</a> ·
+  <a href="docs/CHANGELOG-v1.5.1.md">更新日志</a> ·
+  <a href="https://github.com/cmj666-05/FlowScope/issues">问题反馈</a>
+</p>
 
 ![FlowScope 实时监控首页，玻璃主题下的网速曲线和应用排行](docs/images/home-glass.png)
 
@@ -10,13 +23,14 @@ FlowScope 是一款适用于 Windows 10/11 x64 的原生流量监控工具。实
 
 ## 快速开始
 
-1. 下载 [FlowScope v1.5.0](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.0.exe)，双击即可运行。可在[更新清单](https://flow.cmjjj.com/flowscope/latest.json)核对版本和 SHA-256。
-2. 在「实时监控」页选择采集来源。两种来源的用量分别记账。
+1. 下载 [FlowScope v1.5.1](https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe)，双击即可运行。可在[更新清单](https://flow.cmjjj.com/flowscope/latest.json)核对版本和 SHA-256。
+2. 默认使用 **Windows 全局**，以管理员身份运行即可采集。需要另行统计代理用量时，在「设置 → 采集设置」打开「启用代理流量」。关闭后停止代理探测和记账，保留原有历史及接口配置。
+3. 在「设置 → 软件更新」检查版本。下载时自动比较直连和 GitHub 的响应速度。仅当两条线路的版本和 SHA-256 一致时才会切换线路。
 
 | 来源 | 统计范围 | 使用条件 |
 | --- | --- | --- |
 | Windows 全局 | 通过 Windows 事件跟踪（ETW）按应用统计全机 TCP/UDP 流量 | 以管理员身份运行。设置中可选择是否计入本机回环流量。 |
-| 代理流量 | 通用匹配各类代理软件流量（FlClash、Clash Verge、Mihomo Party、Clash Nyanpasu、v2rayN / Xray、sing-box、NekoBox、Shadowsocks、TUN 等）。API 有出站链时排除 DIRECT。缺少出站链、按端口或 TUN 匹配时标注为估算。 | 默认留空即可自动识别：优先探测 Clash / Mihomo 控制接口（命名管道或本地 HTTP API），未提供控制接口时自动通过共享 ETW 匹配系统代理端口、代理核心监听端口与 Wintun/TUN 虚拟网卡（需管理员权限）。也可在设置中手动指定 `host:port`、`proxy://`、`http://` 或命名管道。 |
+| 代理流量 | 通用匹配各类代理软件流量（FlClash、Clash Verge、Mihomo Party、Clash Nyanpasu、v2rayN / Xray、sing-box、NekoBox、Shadowsocks、TUN 等）。API 有出站链时排除 DIRECT。缺少出站链、按端口或 TUN 匹配时标注为估算。 | 开启后将接口留空即可自动识别。优先探测 Clash / Mihomo 控制接口（命名管道或本地 HTTP API），未提供控制接口时自动通过共享 ETW 匹配系统代理端口、代理核心监听端口与 Wintun/TUN 虚拟网卡（需管理员权限）。也可在设置中手动指定 `host:port`、`proxy://`、`http://` 或命名管道。 |
 
 ## 查看用量
 
@@ -28,14 +42,14 @@ FlowScope 是一款适用于 Windows 10/11 x64 的原生流量监控工具。实
 
 历史和设置默认保存在 `%LOCALAPPDATA%\FlowScope`。小时历史默认保留 90 天。日对比另存今天和昨天的分钟下载量与覆盖标记。
 
-## v1.5.0 正式版
+## v1.5.1 正式版
 
-完整变更见[更新日志](docs/CHANGELOG-v1.5.0.md)。
+完整变更见[更新日志](docs/CHANGELOG-v1.5.1.md)。
 
 - **实时监控**。点击曲线右上角即可切换 1、5、30 分钟。点击底部的采集状态可查看采样质量和出站来源。单击实时榜中的应用可聚焦曲线，按住 Ctrl 再选一个应用可对比两者的双向合计速率。蓝色代表 A，橙色代表 B。点击标题回到全部应用，双击一行打开该应用的小时历史。
 - **排行榜**可拖动表头分隔线调宽，右键表头隐藏列。右键应用可以固定、设置别名、分组及每日用量提醒。同名组允许合并不同安装目录，展开后仍可按路径查阅原始用量。分组填 `-` 可禁用自动归组。共享 WebView 不推定归属。
 - **暂停**冻结画面，后台继续记账。在「设置 → 采集设置」或托盘菜单选择「停止采集」才会中断记账。重启程序自动恢复采集。
-- **采集详情**可从首页底部状态或「设置 → 采集设置 → 采集详情」打开。按日期记录每种来源的代理出站字节数。含目标地址推断的 API 采样整体归到估算类。缺失出站链的记录无法据此确认实际计费。Windows 全局和代理分别轮询。
+- **采集详情**可从首页底部状态或「设置 → 采集设置 → 采集详情」打开。按日期记录每种来源的代理出站字节数。含目标地址推断的 API 采样整体归到估算类。缺失出站链的记录无法据此确认实际计费。开启代理流量后，两个来源分别轮询。
 - **历史峰值**保存每分钟双向合计速率最高的一次采样和当时的首位应用，保留 30 天，显示速率最高的 500 项。**分钟趋势**保留 7 天。从「历史统计」的应用明细、历史峰值、分钟趋势、昨日对比切换查看。分钟趋势显示区间末日或选中的一天。右键应用也可进入对应分钟趋势。导出仍使用区间汇总。数据通常在 5 秒内写入。
 - **代理套餐**默认关闭。在「设置 → 流量套餐」配置额度和校准值，在「通知与提醒」配置用量和速率提醒。填写十进制 GB 额度，选择每月重置日，或设置天数和起算日。校准只影响本期，达到 80%、90%、100% 时通过托盘提醒。日均预测依据过去七天中有记录的自然日。历史不全时可按服务商已用量校准。速率提醒以 MiB/s 为单位，每个来源冷却 5 分钟。
 - **设置**按常规设置、外观与显示、应用排行、采集设置、流量套餐、通知与提醒、托盘与悬浮窗、软件更新分组。支持玻璃主题、紧凑前五项、默认排序、显示列、网速单位、动态托盘、悬浮窗。悬浮窗可拖动、双击回到主窗口、右键关闭，默认全屏时隐藏。动态托盘和悬浮窗均默认关闭。

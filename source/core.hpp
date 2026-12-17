@@ -45,12 +45,34 @@ inline const wchar_t* basisName(Basis source) {
     }
 }
 struct Snapshot { Bytes total; std::vector<Link> links; Basis basis{Basis::api}; };
-struct Tick { Tally bytes; std::wstring status; bool live{}; Bytes external; bool coverageComplete{true}; double spanSeconds{}; Basis basis{}; unsigned timeouts{}; };
+// ETW timestamps are UTC FILETIME milliseconds. Keep the smoothed aggregate
+// for the graph, and preserve the minute boundaries for durable accounting.
+struct EtwMinute {
+    uint64_t utcMs{};
+    Tally bytes;
+};
+struct EtwWindow {
+    uint64_t throughMs{}; // exclusive end, also advanced on idle polls
+    std::vector<EtwMinute> minutes;
+};
+struct Tick {
+    Tally bytes;
+    std::wstring status;
+    bool live{};
+    Bytes external;
+    bool coverageComplete{true};
+    double spanSeconds{};
+    Basis basis{};
+    unsigned timeouts{};
+    EtwWindow etw{};
+};
 
+uint64_t etwUtcNowMs() noexcept;
 class EtwBucketQueue {
     std::map<uint64_t, Tally> buckets_;
-    uint64_t lastCutoffBucket_{};
-    bool hasCutoff_{};
+    uint64_t startMs_{}, lastCutoffMs_{};
+    bool hasCutoff_{}, closed_{};
+    Tally takeUntil(uint64_t endMs, double* span, EtwWindow* window);
 public:
     static constexpr uint64_t kBucketMs = 100;
     // Watermark lag must exceed ETW's 1000ms FlushTimer + ProcessTrace multi-CPU sort latency
@@ -60,7 +82,8 @@ public:
 
     void add(uint64_t eventTimeMs, const std::wstring& path, Bytes bytes);
     void addBucket(uint64_t bucketIndex, const std::wstring& path, Bytes bytes);
-    Tally drain(uint64_t nowMs, double* spanSecondsOut = nullptr);
+    Tally drain(uint64_t nowMs, double* spanSecondsOut = nullptr, EtwWindow* window = nullptr);
+    Tally finish(uint64_t stopMs, double* spanSecondsOut = nullptr, EtwWindow* window = nullptr);
     void reset(uint64_t nowMs = 0);
     bool empty() const noexcept { return buckets_.empty(); }
     size_t bucketCount() const noexcept { return buckets_.size(); }
@@ -161,5 +184,7 @@ public:
     Collector& operator=(const Collector&) = delete;
     void updateOptions(const CollectorOptions& options);
     Tick poll();
+    Tick takeTail(); // buffered ETW data on a source change
+    Tick finish(uint64_t stopMs, bool stopSession);
     void reset();
 };

@@ -21,28 +21,30 @@
         }
     }
 
-    void queueUsage(Bucket bucket, const Tick& tick, std::optional<DownloadMinute> minute, int minuteOfDay,const Peak& peak) {
-        if (tick.bytes.empty() && !minute && !tick.external.total()) return;
+    void queueUsage(Bucket bucket, const Tally& bytes, Bytes external, Basis basis,
+                    std::optional<DownloadMinute> minute, int minuteOfDay, const Peak& peak) {
+        if (bytes.empty() && !minute && !external.total()) return;
         std::lock_guard lock(pendingLock);
-        if (!tick.bytes.empty()) {
-            mergeTallyBounded(pending[bucket], tick.bytes);
-            mergeTallyBounded(unshownUsage[bucket], tick.bytes);
+        if (!bytes.empty()) {
+            mergeTallyBounded(pending[bucket], bytes);
+            mergeTallyBounded(unshownUsage[{bucket.day,minuteOfDay,bucket.mode}], bytes);
             if (minuteOfDay >= 0) {
                 const MinuteBucket key{bucket.day, minuteOfDay, bucket.mode};
                 pendingExtra.record(key,peak);
                 if (pendingExtra.peaks.size()>5760) pendingExtra.peaks.erase(pendingExtra.peaks.begin());
-                mergeTallyBounded(pendingRecent[key], tick.bytes);
-                if (collectingSuffix) mergeTallyBounded(snapshotSuffix[key], tick.bytes);
+                mergeTallyBounded(pendingRecent[key], bytes);
+                if (collectingSuffix) mergeTallyBounded(snapshotSuffix[key], bytes);
                 while (pendingRecent.size() > 5760) pendingRecent.erase(pendingRecent.begin());
             }
             while (pending.size() > kMaxPendingBuckets) pending.erase(pending.begin());
         }
-        if (bucket.mode == 0 && (!tick.bytes.empty() || tick.external.total())) {
+        if (bucket.mode == 0 && (!bytes.empty() || external.total())) {
             // Also record a measured zero, distinct from pre-upgrade missing proxy history.
-            pendingExtra.sources[{bucket.day,tick.basis}] += tick.external;
-            pendingProxy[bucket.day] += tick.external;
-            unshownProxy[bucket.day] += tick.external;
-            if (collectingSuffix) snapshotProxySuffix[bucket.day] += tick.external;
+            pendingExtra.sources[{bucket.day,basis}] += external;
+            pendingProxy[bucket.day] += external;
+            unshownProxy[bucket.day] += external;
+            unshownSources[{bucket.day,basis}] += external;
+            if (collectingSuffix) snapshotProxySuffix[bucket.day] += external;
         }
         if (minute) pendingMinutes.push_back(std::move(*minute));
     }
@@ -135,6 +137,7 @@
                 if (range && includesMinute(*range,b.mode,b.day,b.minute)) base.addRange(app,bytes);
             }
             if (auto it = snapshotProxySuffix.find(day); it != snapshotProxySuffix.end()) base.proxy.bytes += it->second;
+            for (const auto& [date,b] : snapshotProxySuffix) if (date<day) base.previous[date].bytes+=b;
             for (int m=0; m<2; ++m) { todayApps[m] = std::move(base.today[m]); todayTotals[m] = base.totals[m]; }
             planLoaded=true; previousDays=std::move(base.previous);
             hasEstimate|=base.hasEstimate; hasApi|=base.hasApi;
@@ -143,10 +146,18 @@
         } else {
             for (const auto& [b, apps] : unshownUsage) for (const auto& [app, bytes] : apps) {
                 if (b.day == day) { todayApps[b.mode][app] += bytes; todayTotals[b.mode] += bytes; }
-                if (range && includesMinute(*range,b.mode,b.day,b.hour*60)) { rangeApps[app] += bytes; rangeTotal += bytes; }
+                if (range && includesMinute(*range,b.mode,b.day,b.minute)) { rangeApps[app] += bytes; rangeTotal += bytes; }
             }
-            if (auto it = unshownProxy.find(day); it != unshownProxy.end()) todayProxy.bytes += it->second;
+            for (const auto& [date,b] : unshownProxy) {
+                if (date == day) todayProxy.bytes += b;
+                else if (date < day) previousDays[date].bytes += b;
+            }
         }
+        for (const auto& [key,b] : unshownSources) if (key.first == day && b.total()) {
+            if (key.second == Basis::api) hasApi=true;
+            else hasEstimate=true;
+        }
+        unshownSources.clear();
         const bool changed = newDay || reload || ready || !unshownUsage.empty() || !unshownProxy.empty();
         unshownUsage.clear(); unshownProxy.clear();
         return changed;
@@ -160,6 +171,14 @@
         updateTrayTooltip();
         if (hwnd && IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
         if (popup && IsWindowVisible(popup)) InvalidateRect(popup, nullptr, FALSE);
+    }
+
+    void requestSampleFlush() {
+        {
+            std::lock_guard lock(pendingLock);
+            persistFlushRequested=true;
+        }
+        persistCv.notify_one();
     }
 
     void requestPersistFlush(bool pruneAlso = false) {

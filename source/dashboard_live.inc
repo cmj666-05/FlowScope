@@ -33,16 +33,43 @@
             return L"\x1e"+fsutil::parentDirectory(folder)+L"\\"+stem;
         return {};
     }
-    void groupRows() {
-        std::map<std::wstring,std::vector<Row>> sets;
-        std::vector<Row> output;
-        for (auto& row:realtimeRows) {
-            auto name=groupKey(row.path);
-            if (name.empty()) output.push_back(std::move(row));
-            else sets[name].push_back(std::move(row));
+    struct RowLabel {
+        std::wstring path, display, folded, foldedPath, group, foldedGroup;
+        bool pinned{};
+    };
+    std::vector<RowLabel> rowLabels;
+    std::map<std::wstring,insights::Rule> labelRules;
+    bool labelAutoGroup{};
+    void refreshRowLabels(const Tally& apps) {
+        const auto& options=prefs.insights;
+        // A name can change when another executable with the same basename
+        // appears. Validate the full key set, even when the size is unchanged.
+        if (rowLabels.size()==apps.size() && labelAutoGroup==options.autoGroup && labelRules==options.rules &&
+            std::equal(rowLabels.begin(),rowLabels.end(),apps.begin(),
+                [](const RowLabel& label,const auto& entry){ return label.path==entry.first; })) return;
+        std::vector<std::wstring> paths;
+        paths.reserve(apps.size());
+        for (const auto& [path,_]:apps) paths.push_back(path);
+        auto names=buildDisplayNameMap(paths);
+        rowLabels.clear();
+        rowLabels.reserve(paths.size());
+        for (const auto& path:paths) {
+            auto name=std::move(names.at(path));
+            const auto* r=rule(path);
+            const bool pinned=r && r->pinned;
+            if (r && !r->alias.empty()) name=r->alias;
+            if (pinned) name=L"★ "+name;
+            auto group=groupKey(path);
+            rowLabels.push_back({path,name,lower(name),lower(path),group,lower(group),pinned});
         }
+        labelAutoGroup=options.autoGroup;
+        labelRules=options.rules;
+    }
+    using RowGroups=std::map<std::wstring,std::vector<Row>>;
+    void groupRows(RowGroups& sets, std::vector<Row>& output) {
         for (auto& [name,rows]:sets) {
-            if (rows.size()==1 && (!rule(rows[0].path) || rule(rows[0].path)->group.empty())) {
+            const auto* r=rows.size()==1 ? rule(rows.front().path) : nullptr;
+            if (rows.size()==1 && (!r || r->group.empty())) {
                 output.push_back(std::move(rows.front())); continue;
             }
             auto title=name.front()==L'\x1e'?formatAppName(rows.front().path):name;
@@ -113,12 +140,21 @@
         if (paused) changePause();
         {
             std::lock_guard lock(collectWakeLock);
-            pauseFlag=!pauseFlag.load(); ++collectionEpoch;
+            pauseFlag=!pauseFlag.load();
+            const auto at=etwUtcNowMs();
+            for (int m=0;m<2;++m) {
+                if (pauseFlag && !stopAt[m]) stopAt[m]=at;
+                ++collectionEpoch[m];
+            }
+        }
+        {
+            std::lock_guard lock(frameLock);
+            for (int m=0;m<2;++m) { ++clearSeq[m]; inbox[m].clear(); }
         }
         collectWakeCv.notify_all();
         for (int m=0;m<2;++m) {
             liveBytes[m]={}; livePerApp[m].clear(); modeLive[m]=false;
-            modeStatus[m]=pauseFlag?L"采集已停止 · 不再记账":connecting;
+            modeStatus[m]=!m && !prefs.proxyEnabled?L"代理流量已关闭":pauseFlag?L"采集已停止 · 不再记账":connecting;
         }
         if (auto stop=GetDlgItem(hwnd,stopId)) InvalidateRect(stop,nullptr,FALSE);
         rebuildRealtimeRows(); updateTrayTooltip(); InvalidateRect(hwnd,nullptr,FALSE);

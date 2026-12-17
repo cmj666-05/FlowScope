@@ -139,6 +139,15 @@ void testParseMihomoSnapshotJson() {
         CHECK(!chainSnap->links[2].external);
     }
 
+    for (const std::string chains : {"null","[]","[null]","[3]",R"(["   "])",R"(["","Group"])"}) {
+        const std::string data = R"({"uploadTotal":0,"downloadTotal":4096,"connections":[{"chains":)" +
+            chains + R"(,"metadata":{"destinationIP":"8.8.8.8"}},{"chains":)" +
+            chains + R"(,"metadata":{"destinationIP":"192.168.1.2"}}]})";
+        auto inferred = parseMihomoSnapshotJson(data);
+        CHECK(inferred && inferred->basis == Basis::destination && inferred->links.size() == 2 &&
+              inferred->links[0].external && !inferred->links[1].external);
+    }
+
     auto missingConns = parseMihomoSnapshotJson(R"({"uploadTotal":5,"downloadTotal":6})", &err);
     CHECK(missingConns.has_value());
     CHECK(missingConns && missingConns->total == Bytes{5, 6} && missingConns->links.empty());
@@ -619,6 +628,34 @@ void testEtwBucketQueueWatermark() {
         Tally all = bounded.drain(500000ULL, nullptr);
         CHECK(all.contains(app) && all[app].down == expected);
     }
+
+    // The graph has one sample, but the database needs one part on each side
+    // of the minute boundary, including a stop before the normal watermark.
+    EtwBucketQueue split;
+    split.reset(118000);
+    split.add(119999,app,{7,13});
+    split.add(120000,app,{3,17});
+    EtwWindow window;
+    auto combined=split.drain(121700,nullptr,&window);
+    CHECK(combined[app]==Bytes{10,30});
+    CHECK(window.throughMs==120200 && window.minutes.size()==2);
+    if (window.minutes.size()==2) {
+        CHECK(window.minutes[0].utcMs==119900 && window.minutes[0].bytes.at(app)==Bytes{7,13});
+        CHECK(window.minutes[1].utcMs==120000 && window.minutes[1].bytes.at(app)==Bytes{3,17});
+    }
+    split.reset(150000);
+    for (unsigned i=0;i<20;i++) split.add(150000+i*100,app,{0,1048576});
+    CHECK(split.drain(152000).at(app).down==5*1048576);
+    CHECK(split.finish(152000,nullptr,&window).at(app).down==15*1048576);
+    CHECK(split.finish(152000).empty());
+    split.add(152001,app,{4,5});
+    CHECK(split.empty());
+    split.reset(153055);
+    split.add(153054,app,{1,2});
+    split.add(153055,app,{3,4});
+    split.add(153100,app,{5,6});
+    CHECK(split.finish(153100).at(app)==Bytes{3,4});
+    CHECK(split.empty());
 
     std::cout << "PASS: EtwBucketQueue watermark stability, byte conservation, and bounded memory\n";
 }

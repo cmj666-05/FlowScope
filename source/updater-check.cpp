@@ -181,6 +181,34 @@ void testUrlNormalizationAndSafety() {
     CHECK(!isDirectExecutableUrl(L"https://example.com/download#FlowScope.exe"));
 }
 
+void testOfficialUpdates() {
+    const std::string hash(64,'a');
+    auto direct=parseUpdateManifestJson(R"({"version":"1.5.1","download_url":"https://flow.cmjjj.com/flowscope/FlowScope-v1.5.1.exe","sha256":")"+
+        hash+"\"}",L"1.5.0");
+    auto gh=parseUpdateManifestJson(R"({"tag_name":"v1.5.1","assets":[
+        {"name":"linux.tar.gz","browser_download_url":"https://example.com/linux.tar.gz","digest":"sha256:bad"},
+        {"name":"FlowScope-v1.5.1.exe","browser_download_url":"https://github.com/cmj666-05/FlowScope/releases/download/v1.5.1/FlowScope-v1.5.1.exe","digest":"sha256:)"+
+        hash+"\"}]}",L"1.5.0");
+    auto pair=chooseOfficialRelease(direct,gh);
+    CHECK(pair.status==UpdateStatus::UpdateAvailable && pair.sha256==std::wstring(64,L'a'));
+    CHECK(pair.downloadUrl==direct.downloadUrl && pair.alternateUrl==gh.downloadUrl && !pair.alternateUrl.empty());
+    CHECK(chooseOfficialRelease({},gh).downloadUrl==gh.downloadUrl);
+    CHECK(chooseOfficialRelease(direct,{}).downloadUrl==direct.downloadUrl);
+    auto newer=gh;
+    newer.latestVersion=L"1.5.2";
+    newer.downloadUrl=L"https://github.com/cmj666-05/FlowScope/releases/download/v1.5.2/FlowScope-v1.5.2.exe";
+    auto latest=chooseOfficialRelease(direct,newer);
+    CHECK(latest.downloadUrl==newer.downloadUrl && latest.alternateUrl.empty());
+    gh.sha256=std::wstring(64,L'b');
+    CHECK(chooseOfficialRelease(direct,gh).status==UpdateStatus::ParseError);
+    direct.downloadUrl=L"https://example.com/FlowScope-v1.5.1.exe";
+    CHECK(chooseOfficialRelease(direct,{}).status==UpdateStatus::ParseError);
+    gh.sha256.clear();
+    CHECK(chooseOfficialRelease({},gh).status!=UpdateStatus::UpdateAvailable);
+    std::atomic<bool> cancelled{true};
+    CHECK(checkOfficialUpdates(&cancelled).status==UpdateStatus::Cancelled);
+}
+
 void testManifestParsing() {
     // 1. GitHub Releases API JSON with mixed assets (prefer Windows .exe over .zip/.sha256/.tar.gz)
     const std::string ghJson = R"({
@@ -456,7 +484,14 @@ class MockHttpServer {
             }
             closesocket(client);
             return;
-        } else if (path == "/payload.exe") {
+        } else if (path == "/probe-only.exe") {
+            const bool range=req.find("Range: bytes=0-1")!=std::string::npos;
+            sendAll(client,range ? "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/65536\r\nConnection: close\r\n\r\nMZ"
+                                 : "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            closesocket(client);
+            return;
+        } else if (path == "/payload.exe" || path == "/delayed.exe") {
+            if (path=="/delayed.exe") Sleep(180);
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
                 std::to_string(payloadBytes_.size()) + "\r\nConnection: close\r\n\r\n";
             sendAll(client, hdr);
@@ -693,48 +728,32 @@ void testPreferencesRoundTrip() {
     fs::create_directories(tempRoot);
     const std::wstring dir = tempRoot.wstring();
 
-    // 1. Default-constructed Preferences & missing settings.ini return built-in default update URL
+    // 1. New configurations default to global collection only.
     {
         Preferences def{};
-        CHECK(def.updateSourceUrl == kDefaultUpdateSourceUrl);
+        CHECK(!def.proxyEnabled);
         auto p = readPreferences(dir);
         CHECK(p.silent == true);
         CHECK(p.closeToTray == true);
         CHECK(p.retention == 90);
         CHECK(p.elevateOnLaunch == true);
         CHECK(p.autoCheckUpdates == true);
-        CHECK(p.updateSourceUrl == kDefaultUpdateSourceUrl);
         CHECK(p.skippedVersion.empty());
     }
 
-    // 2. Backwards compatibility with pristine v1.2.6 settings.ini (falls back to built-in default URL)
+    // 2. Backwards compatibility with pristine v1.2.6 settings.ini
     {
         std::ofstream out(tempRoot / L"settings.ini", std::ios::binary);
         out << "[FlowScope]\r\nSilent=0\r\nCloseToTray=0\r\nRetention=365\r\nElevateOnLaunch=0\r\n";
         out.close();
         auto p = readPreferences(dir);
+        CHECK(!p.proxyEnabled);
         CHECK(p.silent == false);
         CHECK(p.closeToTray == false);
         CHECK(p.retention == 365);
         CHECK(p.elevateOnLaunch == false);
         CHECK(p.autoCheckUpdates == true);
-        CHECK(p.updateSourceUrl == kDefaultUpdateSourceUrl);
         CHECK(p.skippedVersion.empty());
-    }
-
-    // 2b. Empty / whitespace-only UpdateSourceUrl in earlier v1.3.0 INI falls back to built-in default URL
-    {
-        std::ofstream out(tempRoot / L"settings.ini", std::ios::binary);
-        out << "[FlowScope]\r\nSilent=1\r\nAutoCheckUpdates=1\r\nUpdateSourceUrl=\r\nSkippedVersion=\r\n";
-        out.close();
-        auto p1 = readPreferences(dir);
-        CHECK(p1.updateSourceUrl == kDefaultUpdateSourceUrl);
-
-        std::ofstream out2(tempRoot / L"settings.ini", std::ios::binary);
-        out2 << "[FlowScope]\r\nupdate_source_url=\"   \"\r\n";
-        out2.close();
-        auto p2 = readPreferences(dir);
-        CHECK(p2.updateSourceUrl == kDefaultUpdateSourceUrl);
     }
 
     // 3. Snake_case alias compatibility (e.g. update_source_url, auto_check_updates, skipped_version)
@@ -755,7 +774,11 @@ void testPreferencesRoundTrip() {
         CHECK(p.retention == 30);
         CHECK(p.elevateOnLaunch == false);
         CHECK(p.autoCheckUpdates == false);
-        CHECK(p.updateSourceUrl == L"http://127.0.0.1:18080/update-new.json");
+        CHECK(savePreferences(dir,p));
+        std::ifstream saved(tempRoot / L"settings.ini",std::ios::binary);
+        std::string contents((std::istreambuf_iterator<char>(saved)),{});
+        CHECK(!contents.empty() && contents.find("18080")==std::string::npos &&
+            contents.find("UpdateSourceUrl")==std::string::npos);
         CHECK(p.skippedVersion == L"1.4.0");
     }
 
@@ -764,10 +787,12 @@ void testPreferencesRoundTrip() {
         Preferences p{};
         p.silent = false;
         p.closeToTray = true;
+        CHECK(!p.proxyEnabled);
+        p.proxyEnabled = true;
         p.retention = 0;
         p.elevateOnLaunch = false;
         p.autoCheckUpdates = false;
-        p.updateSourceUrl = L"https://example.com/更新/manifest.json?channel=stable&v=1\r\nSilent=1";
+        p.clashEndpoint = L"http://127.0.0.1:9090/\r\nSilent=1";
         p.skippedVersion = L"1.4.0-测试";
         CHECK(savePreferences(dir, p));
 
@@ -777,8 +802,14 @@ void testPreferencesRoundTrip() {
         CHECK(loaded.retention == 0);
         CHECK(loaded.elevateOnLaunch == false);
         CHECK(loaded.autoCheckUpdates == false);
-        CHECK(loaded.updateSourceUrl == L"https://example.com/更新/manifest.json?channel=stable&v=1Silent=1");
+        CHECK(loaded.clashEndpoint == L"http://127.0.0.1:9090/Silent=1");
         CHECK(loaded.skippedVersion == L"1.4.0-测试");
+        CHECK(loaded.proxyEnabled);
+        loaded.proxyEnabled = false;
+        loaded.clashEndpoint = L"127.0.0.1:7890";
+        CHECK(savePreferences(dir, loaded));
+        const auto off = readPreferences(dir, false);
+        CHECK(!off.proxyEnabled && off.clashEndpoint == loaded.clashEndpoint);
     }
 
     // 5. UTF-16 LE BOM settings.ini read compatibility
@@ -793,7 +824,7 @@ void testPreferencesRoundTrip() {
         auto loaded = readPreferences(dir);
         CHECK(loaded.silent == false);
         CHECK(loaded.retention == 30);
-        CHECK(loaded.updateSourceUrl == L"owner/repo");
+        CHECK(!loaded.proxyEnabled);
         CHECK(loaded.skippedVersion == L"1.9.0");
     }
 
@@ -1295,6 +1326,27 @@ void testIsolatedSubprocessUpdate() {
     }
     CHECK(countTempStagingDirs() == stagingBefore);
 
+    // Compare the first real payload bytes on separate listeners, then retry only transport failures.
+    {
+        MockHttpServer alternate;
+        alternate.setPayloadBytes(newBytes);
+        CHECK(alternate.start());
+        const auto other=L"http://127.0.0.1:"+std::to_wstring(alternate.port());
+        auto checkRoute=[&](const wchar_t* first,const wchar_t* second,bool viaOther) {
+            auto r=downloadUpdatePackageIsolated(base+first,childComputedSha256,nullptr,nullptr,5000,other+second);
+            CHECK(r.status==DownloadStatus::Success && r.usedAlternate==viaOther);
+            CHECK(r.sha256==childComputedSha256 && r.bytesDownloaded==newBytes.size());
+            if (!r.filePath.empty()) {
+                std::error_code ec;
+                fs::remove_all(fs::path(r.filePath).parent_path(),ec);
+            }
+        };
+        checkRoute(L"/delayed.exe",L"/payload.exe",true);
+        checkRoute(L"/payload.exe",L"/delayed.exe",false);
+        checkRoute(L"/probe-only.exe",L"/delayed.exe",true);
+        checkRoute(L"/missing",L"/payload.exe",true);
+        CHECK(countTempStagingDirs()==stagingBefore);
+    }
     // 6. downloadUpdatePackageIsolated: valid PE64 with uppercase matching SHA-256
     {
         std::wstring upperSha = childComputedSha256;
@@ -1351,6 +1403,7 @@ int main() {
     testSemVer();
     testUrlNormalizationAndSafety();
     testManifestParsing();
+    testOfficialUpdates();
     testPreferencesRoundTrip();
     testIsolatedSubprocessUpdate();
 

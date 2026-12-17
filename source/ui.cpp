@@ -66,18 +66,17 @@ constexpr UINT_PTR trayRetryTimerId = 6;
 constexpr wchar_t windowClass[] = L"FlowScope.History.Main";
 constexpr wchar_t popupClass[] = L"FlowScope.History.Popup";
 constexpr wchar_t calendarClass[] = L"FlowScope.History.Calendar";
-constexpr wchar_t releaseTitle[] = L"FlowScope · v" FLOWSCOPE_VERSION_WSTR;
-constexpr wchar_t releaseWindow[] = L"FlowScope.Default." FLOWSCOPE_VERSION_WSTR;
+constexpr wchar_t releaseTitle[] = L"FlowScope";
 constexpr wchar_t connecting[] = L"正在连接采集源…";
 
 enum {
     searchId = 101, clashId, windowsId, pauseId, clearId, realtimeId, historyId, settingsId,
     spanId, sourceId, firstId, lastId, periodsId, appsId, backId, autostartId, silentId, closeId, retentionId,
     trayOpenId, traySettingsId, trayExitId, trayClashId, trayWindowsId, adminId,
-    autoCheckId, updateUrlId, saveUrlId, checkUpdateId, downloadUpdateId, skipUpdateId,
+    autoCheckId, checkUpdateId=autoCheckId+3, downloadUpdateId, skipUpdateId,
     updateNotesId, updatePillId, bannerViewId, bannerDownloadId, bannerCloseId, trayCheckUpdateId,
-    granDayId, granHourId, viewListId, viewLineId, viewBarId, resetUrlId,
-    browserDownloadId, cancelDownloadId, bannerCancelId,
+    granDayId, granHourId, viewListId, viewLineId, viewBarId,
+    browserDownloadId=viewBarId+2, cancelDownloadId, bannerCancelId,
     exportBtnId, exportCsvId, exportJsonId,
     themeComboId, loopbackId, diagLogId, glassModeId, highPerfCacheId, clashEndpointId=highPerfCacheId+2, clashSecretId, saveClashId, resetClashId,
     ctxCopyNameId, ctxCopyPathId, ctxOpenFolderId, ctxViewHistoryId,
@@ -2152,7 +2151,7 @@ class Dashboard {
     HWND autostartBtn{}, silentBtn{}, adminBtn{}, closeBtn{}, loopbackBtn{}, diagLogBtn{}, glassModeBtn{}, highPerfCacheBtn{};
     HWND themeCombo{}, retentionCombo{};
     HWND clashEndpointBox{}, clashSecretBox{}, saveClashBtn{}, resetClashBtn{};
-    HWND autoCheckBtn{}, updateUrlBox{}, saveUrlBtn{}, resetUrlBtn{};
+    HWND autoCheckBtn{};
     HWND checkUpdateBtn{}, downloadUpdateBtn{}, browserDownloadBtn{}, skipUpdateBtn{}, cancelDownloadBtn{};
     fs_md::MarkdownView updateNotesView;
 
@@ -2233,7 +2232,7 @@ class Dashboard {
 
     // Cached static header text measurements (refreshed on DPI change)
     UINT cachedMetricsDpi{0};
-    int cachedBrandW{92}, cachedVerW{54}, cachedAdminW{52};
+    int cachedBrandW{92}, cachedAdminW{52};
 
     bool trackingMouseLeave{false};
     bool deferredHistoryPending{false};
@@ -2329,7 +2328,7 @@ class Dashboard {
 
     // Navigation & view state
     int tab{0}; // 0=Realtime, 1=History, 2=Settings
-    bool globalMode{false}; // false=Clash(0), true=Windows ETW(1)
+    bool globalMode{true}; // false=Clash(0), true=Windows ETW(1)
     bool paused{false};
     int sortCol{4}; // 0=name, 1=now, 2=up, 3=down, 4=total
     bool sortDesc{true};
@@ -2552,12 +2551,12 @@ class Dashboard {
             G.items[1] = {navX + 81,  12, 74, 30, L"历史统计", historyId};
             G.items[2] = {navX + 158, 12, 74, 30, L"设置",     settingsId};
         } else if (g == 1) {
-            G.trackX = pad; G.trackY = top; G.trackW = 197; G.trackH = 32;
-            G.count = 2;
-            G.activeIdx = globalMode ? 1 : 0;
+            G.trackX = pad; G.trackY = top; G.trackW = prefs.proxyEnabled ? 197 : 108; G.trackH = 32;
+            G.count = prefs.proxyEnabled ? 2 : 1;
+            G.activeIdx = globalMode ? 0 : 1;
             G.visible = (tab == 0);
-            G.items[0] = {pad + 4,  top + 3,  86, 26, L"代理流量",     clashId};
-            G.items[1] = {pad + 93, top + 3, 100, 26, L"Windows 全局", windowsId};
+            G.items[0] = {pad + 4,   top + 3, 100, 26, L"Windows 全局", windowsId};
+            G.items[1] = {pad + 107, top + 3,  86, 26, L"代理流量",     clashId};
         } else if (g == 2) {
             const int r2Y = top + 36;
             G.trackX = pad; G.trackY = r2Y; G.trackW = 110; G.trackH = 30;
@@ -2600,8 +2599,8 @@ class Dashboard {
                 add(66, L"近30天", historyMonthId); add(62, L"自定义", historyCustomId);
                 break;
             case historySourceGroup:
-                G.trackX = pad + 248; G.activeIdx = historySource;
-                add(84, L"代理流量", historyClashId); add(100, L"Windows 全局", historyWindowsId);
+                G.trackX = pad + 248; G.activeIdx = 1 - historySource;
+                add(100, L"Windows 全局", historyWindowsId); add(84, L"代理流量", historyClashId);
                 break;
             case historyFormatGroup:
                 G.trackX = W - pad - 54 - 8 - 108; G.activeIdx = historyJson ? 1 : 0;
@@ -3185,7 +3184,9 @@ class Dashboard {
     std::atomic<bool> stoppingPersist{false};
     std::atomic<bool> pauseFlag{false}; // collection stopped, independent of the display freeze
     std::thread collectThread_, proxyThread_;
-    std::atomic<uint64_t> collectionEpoch{1};
+    std::atomic<bool> proxyEnabled{};
+    std::atomic<uint64_t> collectionEpoch[2]{{1},{1}};
+    uint64_t stopAt[2]{}; // UTC milliseconds, protected by collectWakeLock
     std::atomic<bool> networkDirty{};
     HANDLE changeHandle{};
     std::mutex collectWakeLock;
@@ -3222,7 +3223,8 @@ class Dashboard {
     bool planLoaded{};
     Basis currentSource[2]{};
     bool hasEstimate{}, hasApi{};
-    Batches unshownUsage;
+    MinuteBatches unshownUsage;
+    std::map<std::pair<int,Basis>, Bytes> unshownSources;
     ProxyByDay unshownProxy;
     std::vector<DownloadMinute> pendingMinutes;
     bool persistFlushRequested{};
@@ -3247,6 +3249,8 @@ class Dashboard {
     std::list<std::wstring> iconLru;
     std::unordered_map<std::wstring, IconEntry> iconCache;
     std::unordered_set<std::wstring> iconPending;
+    std::unordered_map<std::wstring,ULONGLONG> iconRetryAfter;
+    bool iconQueueFull{};
     std::thread iconThread_;
     std::mutex iconLock;
     std::condition_variable iconCv;
@@ -3256,7 +3260,7 @@ class Dashboard {
 
     // History state
     int historySpan{0}; // 0=Today, 1=7d, 2=30d, 3=Custom
-    int historySource{};
+    int historySource{1};
     bool historyJson{};
     int dateEndpoint{}, customDates[2]{};
     int calendarCursor{}, calendarToday{};
@@ -3392,7 +3396,7 @@ class Dashboard {
             periodList, appList,
             autostartBtn, silentBtn, adminBtn, closeBtn, loopbackBtn, diagLogBtn, glassModeBtn, highPerfCacheBtn,
             themeCombo, retentionCombo, clashEndpointBox, clashSecretBox, saveClashBtn, resetClashBtn,
-            autoCheckBtn, updateUrlBox, saveUrlBtn, resetUrlBtn,
+            autoCheckBtn,
             checkUpdateBtn, downloadUpdateBtn, browserDownloadBtn, skipUpdateBtn, cancelDownloadBtn
         };
         for (HWND c : all) {
@@ -3400,7 +3404,7 @@ class Dashboard {
             HFONT f = boldFont;
             if (c == searchBox ||
                 c == themeCombo || c == retentionCombo || c == clashEndpointBox || c == clashSecretBox ||
-                c == updateUrlBox || c == periodList || c == appList) {
+                c == periodList || c == appList) {
                 f = metaFont;
             }
             SendMessageW(c, WM_SETFONT, WPARAM(f), TRUE);
@@ -3686,7 +3690,7 @@ class Dashboard {
                 if (HWND hdr = ListView_GetHeader(c)) setGlassProp(hdr);
             }
         }
-        HWND edits[]{searchBox, updateUrlBox, clashEndpointBox, clashSecretBox,
+        HWND edits[]{searchBox, clashEndpointBox, clashSecretBox,
                      planEdits[0],planEdits[1],planEdits[2],planEdits[3],planEdits[4],planEdits[5]};
         for (HWND c : edits) {
             if (!c) continue;
@@ -3777,7 +3781,7 @@ class Dashboard {
 
     bool canInAppUpdate() const {
         return hasUpdateAvailable() &&
-               updateResult.directExecutable &&
+               updateResult.directExecutable && updateResult.sha256.size()==64 &&
                updateResult.isHttpsDownload &&
                isSafeHttpUrl(updateResult.downloadUrl);
     }
@@ -3806,7 +3810,7 @@ class Dashboard {
         L.rightCard = {rightX,top,W-pad,bot};
         L.updAutoY = L.rightCard.top + 66;
         L.updUrlY = L.updAutoY + 34;
-        L.updActY = L.updUrlY + 36;
+        L.updActY = L.updUrlY + 53;
         L.updProgY = L.updActY + 34;
         const bool showProg = (updateFlowState == UpdateFlowState::Downloading || updateFlowState == UpdateFlowState::Applying);
         L.updNotesTop = showProg ? (L.updProgY + 26) : (L.updActY + 38);
@@ -3915,11 +3919,6 @@ class Dashboard {
             const int rx = S.rightCard.left + 14;
             const int rw = (S.rightCard.right - S.rightCard.left) - 28;
             place(autoCheckBtn, S.rightCard.right - 14 - 42, S.updAutoY + 2, 42, 22);
-            place(resetUrlBtn, rx + rw - 52, S.updUrlY, 52, 26);
-            place(saveUrlBtn, rx + rw - 109, S.updUrlY, 52, 26);
-            const int urlWellW = std::max(80, rw - 165);
-            place(updateUrlBox, rx + 50 + 8, S.updUrlY + 4, std::max(64, urlWellW - 16), 18);
-
             const bool busy = (updateFlowState == UpdateFlowState::Downloading || updateFlowState == UpdateFlowState::Applying);
             place(checkUpdateBtn, rx, S.updActY, 72, 26);
             if (busy) {
@@ -3985,8 +3984,7 @@ class Dashboard {
 
         showPreferences(isSt);
         const bool updating=isSt && settingsPage==7;
-        show(autoCheckBtn, updating); show(updateUrlBox, updating);
-        show(saveUrlBtn, updating); show(resetUrlBtn, updating);
+        show(autoCheckBtn, updating);
         show(checkUpdateBtn, updating);
         show(downloadUpdateBtn, updating && !busy && hasUpdateAvailable());
         show(browserDownloadBtn, updating && !busy && canInAppUpdate());
@@ -4044,6 +4042,8 @@ class Dashboard {
         iconCache.clear();
         iconLru.clear();
         iconPending.clear();
+        iconRetryAfter.clear();
+        iconQueueFull=false;
         {
             std::lock_guard<std::mutex> lk(iconLock);
             iconQueue.clear();
@@ -4071,15 +4071,21 @@ class Dashboard {
             iconLru.splice(iconLru.begin(), iconLru, it->second.lruIt);
             return it->second.imageIndex;
         }
-        if (iconPending.find(key) == iconPending.end()) {
-            if (iconPending.size() > 1024) iconPending.clear();
-            iconPending.insert(key);
-            {
-                std::lock_guard<std::mutex> lk(iconLock);
-                if (iconQueue.size() < 256) iconQueue.push_back(path);
-            }
-            iconCv.notify_one();
+        if (iconPending.contains(key)) return 0;
+        if (auto retry=iconRetryAfter.find(key); retry!=iconRetryAfter.end()) {
+            if (GetTickCount64()<retry->second) return 0;
+            iconRetryAfter.erase(retry);
         }
+        {
+            std::lock_guard guard(iconLock);
+            if (iconQueue.size()>=kMaxIconCache || iconPending.size()>=2*kMaxIconCache) {
+                iconQueueFull=true;
+                return 0;
+            }
+            iconQueue.push_back(path);
+            iconPending.insert(key);
+        }
+        iconCv.notify_one();
         return 0;
     }
 
@@ -4129,16 +4135,22 @@ class Dashboard {
             std::lock_guard<std::mutex> lk(iconLock);
             ready.swap(iconResults);
         }
-        if (ready.empty() || !iconList) {
-            for (auto& r : ready) if (r.icon) DestroyIcon(r.icon);
-            return;
-        }
+        if (ready.empty()) return;
+        auto failed=[&](const std::wstring& key) {
+            if (iconRetryAfter.size()>=kMaxIconCache) iconRetryAfter.erase(iconRetryAfter.begin());
+            iconRetryAfter[key]=GetTickCount64()+5000;
+        };
         bool addedAny = false;
         for (auto& r : ready) {
-            if (!r.icon) continue;
+            iconPending.erase(r.key);
+            if (!iconList) { if (r.icon) DestroyIcon(r.icon); continue; }
+            if (!r.icon) { failed(r.key); continue; }
             auto it = iconCache.find(r.key);
             if (it != iconCache.end()) {
-                ImageList_ReplaceIcon(iconList, it->second.imageIndex, r.icon);
+                if (ImageList_ReplaceIcon(iconList,it->second.imageIndex,r.icon)<0) {
+                    DestroyIcon(r.icon);
+                    continue;
+                }
                 rtIconCache.invalidate(it->second.imageIndex);
                 iconLru.splice(iconLru.begin(), iconLru, it->second.lruIt);
                 DestroyIcon(r.icon);
@@ -4148,13 +4160,12 @@ class Dashboard {
             int slot = -1;
             if (iconCache.size() >= kMaxIconCache && !iconLru.empty()) {
                 const std::wstring evictKey = iconLru.back();
-                iconLru.pop_back();
                 auto eit = iconCache.find(evictKey);
                 if (eit != iconCache.end()) {
-                    slot = eit->second.imageIndex;
+                    slot = ImageList_ReplaceIcon(iconList, eit->second.imageIndex, r.icon);
+                    if (slot<0) { DestroyIcon(r.icon); failed(r.key); continue; }
+                    iconLru.pop_back();
                     iconCache.erase(eit);
-                    iconPending.erase(evictKey);
-                    ImageList_ReplaceIcon(iconList, slot, r.icon);
                     rtIconCache.invalidate(slot);
                 }
             }
@@ -4166,19 +4177,14 @@ class Dashboard {
                 iconLru.push_front(r.key);
                 iconCache.emplace(r.key, IconEntry{slot, iconLru.begin()});
                 addedAny = true;
-            }
+            } else failed(r.key);
         }
-        if (!addedAny) return;
+        const bool retryVisible=std::exchange(iconQueueFull,false);
+        if (!addedAny && !retryVisible) return;
         if (tab == 0 && hwnd && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
             invalidateRealtimeTable();
         } else if (tab == 1 && historyView == 0 && appList && IsWindowVisible(appList)) {
-            for (int i = 0; i < int(displayedApps.size()); ++i) {
-                LVITEMW item{};
-                item.mask = LVIF_IMAGE;
-                item.iItem = i;
-                item.iImage = appIcon(displayedApps[size_t(i)].app);
-                ListView_SetItem(appList, &item);
-            }
+            // ListView asks for the visible rows again via LVN_GETDISPINFO.
             InvalidateRect(appList, nullptr, FALSE);
         }
         if (popup && IsWindowVisible(popup)) InvalidateRect(popup, nullptr, FALSE);
@@ -4220,37 +4226,28 @@ class Dashboard {
         realtimeRowsDirty = false;
         const int m = globalMode ? 1 : 0;
         const std::wstring q = lower(trimWideCopy(realtimeQuery));
-        std::vector<std::wstring> allPaths;
         const auto& apps = monitorRange ? rangeApps : todayApps[m];
-        allPaths.reserve(apps.size());
-        for (const auto& [path, _] : apps) allPaths.push_back(path);
-        const auto nameMap = buildDisplayNameMap(allPaths);
+        refreshRowLabels(apps);
 
         std::wstring prevSelectedPath;
         if (rtSelectedRow >= 0 && rtSelectedRow < int(realtimeRows.size())) {
             prevSelectedPath = realtimeRows[size_t(rtSelectedRow)].path;
         }
 
-        realtimeRows.clear();
-        realtimeRows.reserve(apps.size());
-        for (const auto& [path, total] : apps) {
-            const auto itName = nameMap.find(path);
-            std::wstring disp = (itName != nameMap.end()) ? itName->second : formatAppName(path);
-            const auto* appRule=rule(path);
-            if (appRule && !appRule->alias.empty()) disp=appRule->alias;
-            if (appRule && appRule->pinned) disp=L"★ "+disp;
-            std::wstring dispLower = lower(disp);
-            if (!q.empty()) {
-                if (dispLower.find(q) == std::wstring::npos && lower(path).find(q) == std::wstring::npos && lower(groupKey(path)).find(q)==std::wstring::npos) {
-                    continue;
-                }
-            }
+        RowGroups sets;
+        std::vector<Row> output;
+        output.reserve(apps.size());
+        size_t index=0;
+        for (const auto& [path,total]:apps) {
+            const auto& label=rowLabels[index++];
+            if (!q.empty() && label.folded.find(q)==std::wstring::npos &&
+                label.foldedPath.find(q)==std::wstring::npos && label.foldedGroup.find(q)==std::wstring::npos) continue;
             Bytes cur{};
-            if (auto itLive = livePerApp[m].find(path); itLive != livePerApp[m].end()) cur = itLive->second;
-            realtimeRows.push_back(Row{path, disp, std::move(dispLower), total, cur,appRule && appRule->pinned});
+            if (auto live=livePerApp[m].find(path); live!=livePerApp[m].end()) cur=live->second;
+            auto& rows=label.group.empty()?output:sets[label.group];
+            rows.push_back({path,label.display,label.folded,total,cur,label.pinned});
         }
-
-        groupRows();
+        groupRows(sets,output);
 
         syncRankAnim();
         rtSelectedRow = -1;
@@ -4284,20 +4281,17 @@ class Dashboard {
         bool rowsChanged=changed;
         for (int m = 0; m < 2; ++m) {
             for (auto& f : drained[m]) {
-                if (pauseFlag) continue;
+                if (pauseFlag || (!m && !prefs.proxyEnabled) || f.generation != curGen[m]) continue;
                 auto& d=diagnostics[m]; ++d.polls; d.latency=f.latency; d.worst=std::max<uint64_t>(d.worst,f.latency);
                 d.timeouts=std::max<uint64_t>(d.timeouts,f.tick.timeouts);
                 if (!f.tick.live) ++d.missed;
                 if (f.tick.live && !f.tick.coverageComplete) ++d.losses;
                 currentSource[m]=f.tick.basis;
-                if (!m && f.tick.live && f.tick.external.total() && dayKey(f.time)==day) {
-                    if (f.tick.basis==Basis::api) hasApi=true; else hasEstimate=true;
-                }
                 modeStatus[m] = f.tick.status;
                 if (!m && f.tick.live) modeStatus[m]+=std::wstring(L" · ")+basisName(f.tick.basis);
                 modeLive[m] = f.tick.live;
                 changed = true;
-                if (f.generation != curGen[m] || dayKey(f.time) != day) continue;
+                if (dayKey(f.time) != day) continue;
 
                 Bytes tickSum{};
                 for (const auto& entry : f.tick.bytes) tickSum += entry.second;
@@ -4432,7 +4426,7 @@ class Dashboard {
         HWND lv,
         int colCount,
         const std::vector<std::vector<std::wstring>>& rows,
-        const std::vector<int>* icons,
+        bool imageCallback,
         std::vector<std::wstring>& cache,
         const std::vector<std::wstring>& rowKeys,
         std::vector<std::wstring>& prevRowKeys) {
@@ -4459,11 +4453,11 @@ class Dashboard {
             const bool isNew = (r >= prevCount);
             if (isNew) {
                 LVITEMW item{};
-                item.mask = LVIF_TEXT | (icons ? LVIF_IMAGE : 0);
+                item.mask = LVIF_TEXT | (imageCallback ? LVIF_IMAGE : 0);
                 item.iItem = r;
                 item.iSubItem = 0;
                 item.pszText = const_cast<wchar_t*>(rows[size_t(r)][0].c_str());
-                item.iImage = icons ? (*icons)[size_t(r)] : 0;
+                item.iImage = imageCallback ? I_IMAGECALLBACK : 0;
                 ListView_InsertItem(lv, &item);
                 cache[size_t(r) * size_t(colCount)] = rows[size_t(r)][0];
                 for (int c = 1; c < colCount; ++c) {
@@ -4471,13 +4465,6 @@ class Dashboard {
                     cache[size_t(r) * size_t(colCount) + size_t(c)] = rows[size_t(r)][size_t(c)];
                 }
             } else {
-                if (icons) {
-                    LVITEMW item{};
-                    item.mask = LVIF_IMAGE;
-                    item.iItem = r;
-                    item.iImage = (*icons)[size_t(r)];
-                    ListView_SetItem(lv, &item);
-                }
                 for (int c = 0; c < colCount; ++c) {
                     const size_t idx = size_t(r) * size_t(colCount) + size_t(c);
                     if (cache[idx] != rows[size_t(r)][size_t(c)]) {
@@ -4651,22 +4638,19 @@ class Dashboard {
                 pRows.push_back({p.label, units(double(p.bytes.up)), units(double(p.bytes.down)), units(double(p.bytes.total()))});
                 pKeys.push_back(std::to_wstring(p.day) + L":" + std::to_wstring(p.hour));
             }
-            updateListViewDiff(periodList, 4, pRows, nullptr, periodCellCache, pKeys, prevPeriodKeys);
+            updateListViewDiff(periodList, 4, pRows, false, periodCellCache, pKeys, prevPeriodKeys);
 
             std::vector<std::vector<std::wstring>> aRows;
-            std::vector<int> aIcons;
             std::vector<std::wstring> aKeys;
             aRows.reserve(displayedApps.size());
-            aIcons.reserve(displayedApps.size());
             aKeys.reserve(displayedApps.size());
             for (const auto& a : displayedApps) {
                 const auto itN = histDisplayNames.find(a.app);
                 const std::wstring disp = (itN != histDisplayNames.end()) ? itN->second : formatAppName(a.app);
                 aRows.push_back({disp, units(double(a.bytes.up)), units(double(a.bytes.down)), units(double(a.bytes.total()))});
-                aIcons.push_back(appIcon(a.app));
                 aKeys.push_back(a.app);
             }
-            updateListViewDiff(appList, 4, aRows, &aIcons, appCellCache, aKeys, prevAppKeys);
+            updateListViewDiff(appList, 4, aRows, true, appCellCache, aKeys, prevAppKeys);
         }
 
         if (!detailMode && historyView != 0) {
@@ -4772,9 +4756,8 @@ class Dashboard {
             updateFlowMessage.clear();
             updateFlowErrorDetail.clear();
         }
-        const std::wstring src = prefs.updateSourceUrl;
-        updateCheckThread_ = std::thread([job, src]() {
-            auto res = checkForUpdatesIsolated(src, kAppVersion, &job->cancel, 10000);
+        updateCheckThread_ = std::thread([job]() {
+            auto res = checkOfficialUpdates(&job->cancel);
             {
                 std::lock_guard<std::mutex> lk(job->mutex);
                 job->result = std::move(res);
@@ -4853,14 +4836,15 @@ class Dashboard {
         downloadDoneBytes = 0;
         downloadTotalBytes = 0;
         downloadAnimPhase = 0;
-        updateFlowMessage = L"正在下载 v" + updateResult.latestVersion + L"…";
+        updateFlowMessage = updateResult.alternateUrl.empty() ? L"正在下载 v" + updateResult.latestVersion + L"…"
+            : L"正在比较直连和 GitHub 的下载响应…";
         updateFlowErrorDetail.clear();
         bannerDismissed = false;
         SetTimer(hwnd, downloadAnimTimerId, 120, nullptr);
 
         const std::wstring url = updateResult.downloadUrl;
         const std::wstring sha = updateResult.sha256;
-        updateDownloadThread_ = std::thread([job, url, sha]() {
+        updateDownloadThread_ = std::thread([job, url, sha, alternate=updateResult.alternateUrl]() {
             auto res = downloadUpdatePackageIsolated(
                 url, sha,
                 [job](uint64_t done, uint64_t total) {
@@ -4875,7 +4859,7 @@ class Dashboard {
                         }
                     }
                 },
-                &job->cancel, 15000);
+                &job->cancel, 15000, alternate);
             {
                 std::lock_guard<std::mutex> lk(job->mutex);
                 job->result = std::move(res);
@@ -4901,6 +4885,8 @@ class Dashboard {
         if (!activeDownloadJob || updateFlowState != UpdateFlowState::Downloading) return;
         downloadDoneBytes = activeDownloadJob->downloaded.load();
         downloadTotalBytes = activeDownloadJob->total.load();
+        if (downloadDoneBytes || downloadTotalBytes)
+            updateFlowMessage=L"正在下载 v"+updateResult.latestVersion+L"…";
         if (hwnd && IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -5025,7 +5011,7 @@ class Dashboard {
             L"\n↓ " + units(double(liveBytes[m].down) / sec, true) +
             L"  ↑ " + units(double(liveBytes[m].up) / sec, true);
         tip+=L"\n今日 "+units(todayTotals[m].total());
-        if (prefs.insights.limit && planLoaded) tip+=L" · 套餐剩余 "+gb(currentPlan(prefs.insights).left);
+        if (prefs.proxyEnabled && prefs.insights.limit && planLoaded) tip+=L" · 套餐剩余 "+gb(currentPlan(prefs.insights).left);
         if (pauseFlag) tip+=L" · 已停止";
         if (!trayAdded) {
             lastTrayTooltip = tip;
@@ -5150,20 +5136,16 @@ class Dashboard {
                 s.line(0, headerHeight() - 1, W + 2, headerHeight() - 1, T.borderCol);
             }
         }
-        const std::wstring verStr = L"v" FLOWSCOPE_VERSION_WSTR;
         if (cachedMetricsDpi != dpi) {
             cachedMetricsDpi = dpi;
             cachedBrandW = std::max(92, s.measure(brandFont, L"FlowScope") + 6);
-            cachedVerW = std::max(54, s.measure(pillFont, verStr) + 18);
             cachedAdminW = std::max(52, s.measure(pillFont, L"管理员") + 18);
         }
-        if (s.intersects(12, 10, 48 + cachedBrandW + cachedVerW + cachedAdminW + 16, 36)) {
+        if (s.intersects(12, 10, 48 + cachedBrandW + cachedAdminW + 16, 36)) {
             s.drawEmblem(14, 13, 28);
             s.txt(brandFont, T.inkPrimary, L"FlowScope", 48, 15, cachedBrandW, 24);
-            const int verX = 48 + cachedBrandW + 4;
-            s.pill(pillFont, verStr, verX, 17, cachedVerW, 20, T.softBg, T.borderCol, T.inkMuted, 9.f);
             if (isAdmin) {
-                s.pill(pillFont, L"管理员", verX + cachedVerW + 4, 17, cachedAdminW, 20, T.emeraldBg, T.emeraldBorder, T.emeraldText, 9.f);
+                s.pill(pillFont, L"管理员", 48 + cachedBrandW + 4, 17, cachedAdminW, 20, T.emeraldBg, T.emeraldBorder, T.emeraldText, 9.f);
             }
         }
 
@@ -5737,7 +5719,7 @@ class Dashboard {
         }
 
         planRect={};
-        if (prefs.insights.limit) {
+        if (prefs.proxyEnabled && prefs.insights.limit) {
             const auto y=stripY+stripH+4;
             planRect={pad,y,W-pad,y+30};
             s.txt(metaFont,T.inkPrimary,planLabel(),pad+4,y,W-2*pad-8,24);
@@ -5749,7 +5731,7 @@ class Dashboard {
             }
         }
         // Realtime Table Card (always update layout rects so hit-testing stays current even when culled)
-        const int tblTop = stripY + stripH + 10 + (prefs.insights.limit?30:0);
+        const int tblTop = stripY + stripH + 10 + (prefs.proxyEnabled && prefs.insights.limit?30:0);
         const int tblH = std::max(120, bot - tblTop);
         rtTableRect = {pad, tblTop, W - pad, tblTop + tblH};
 
@@ -6543,8 +6525,11 @@ class Dashboard {
         s.line(rx, S.rightCard.top + 62, S.rightCard.right - 14, S.rightCard.top + 62, T.dividerCol);
 
         s.txt(metaFont, T.inkPrimary, L"启动时自动检查更新", rx, S.updAutoY, rw - 52, 26);
-        s.txt(metaFont, T.inkSecondary, L"更新源", rx, S.updUrlY, 48, 26);
-        paintInputWell(s, rx + 50, S.updUrlY, std::max(80, rw - 165), 26, 11.f, 7.f, true, updateUrlBox && GetFocus() == updateUrlBox);
+        s.txt(metaFont,T.inkSecondary,L"直连",rx,S.updUrlY,54,21);
+        s.txt(metaFont,T.inkPrimary,L"flow.cmjjj.com/flowscope",rx+60,S.updUrlY,rw-60,21);
+        s.txt(metaFont,T.inkSecondary,L"GitHub",rx,S.updUrlY+22,58,21);
+        s.txt(metaFont,T.inkPrimary,L"github.com/cmj666-05/FlowScope",rx+60,S.updUrlY+22,rw-60,21);
+        if (rw>=480) s.txt(metaFont,T.inkMuted,L"下载时自动选择低延迟线路",rx+rw-190,S.updUrlY,190,21,DT_RIGHT);
 
         // Progress bar during download/apply
         if (updateFlowState == UpdateFlowState::Downloading || updateFlowState == UpdateFlowState::Applying) {
@@ -6630,7 +6615,7 @@ class Dashboard {
             s.card(pad, c2Y, leftW, stripH - cardH - 8, 10.f);
             s.card(rightX, stripY, rightW, stripH, 12.f);
 
-            const int tblTop = stripY + stripH + 10 + (prefs.insights.limit?30:0);
+            const int tblTop = stripY + stripH + 10 + (prefs.proxyEnabled && prefs.insights.limit?30:0);
             const int tblH = std::max(120, bot - tblTop);
             const int tblW = W - pad * 2;
             const int headH = 30;
@@ -7012,7 +6997,7 @@ class Dashboard {
                 bd = bg; txtCol = T.inkSecondary; drawBorder = false; useGlassRim = false;
                 fillAlpha = glass ? (down ? (T.isDark ? 34 : 135) : (hovered ? (T.isDark ? 20 : 90) : 0)) : 255;
             }
-        } else if (id == downloadUpdateId || id == bannerDownloadId || id == saveUrlId || id == saveClashId) {
+        } else if (id == downloadUpdateId || id == bannerDownloadId || id == saveClashId) {
             bg = down ? T.accentPressed : (hovered ? T.accentHover : T.accentBlue);
             bd = bg; txtCol = T.onAccent; drawBorder = false;
             fillAlpha = disabled ? 140 : (glass ? 232 : 255);
@@ -7279,8 +7264,9 @@ class Dashboard {
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, trayOpenId, L"打开主界面");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (!globalMode ? MF_CHECKED : 0), trayClashId, L"代理流量模式");
         AppendMenuW(menu, MF_STRING | (globalMode ? MF_CHECKED : 0), trayWindowsId, L"Windows 全局模式");
+        if (prefs.proxyEnabled)
+            AppendMenuW(menu, MF_STRING | (!globalMode ? MF_CHECKED : 0), trayClashId, L"代理流量模式");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu,MF_STRING,stopId,pauseFlag?L"恢复采集":L"停止采集（停止记账）");
         AppendMenuW(menu,MF_STRING|(prefs.insights.floating?MF_CHECKED:0),overlayId,L"桌面悬浮窗");
@@ -7602,7 +7588,7 @@ class Dashboard {
         }
         case WM_LBUTTONUP: {
             POINT pt{popLogical(GET_X_LPARAM(lp)), popLogical(GET_Y_LPARAM(lp))};
-            if (PtInRect(&popModeRect, pt)) {
+            if (prefs.proxyEnabled && PtInRect(&popModeRect, pt)) {
                 globalMode = !globalMode;
                 refreshDailyUsage(localDay());
                 rebuildRealtimeRows();
@@ -8190,21 +8176,11 @@ class Dashboard {
             break;
         case clashId:
         case trayClashId:
-            globalMode = false;
-            if (paused) changePause();
-            selectTrend({});
-            refreshDailyUsage(localDay());
-            setRtScrollImmediate(0.f);
-            rtSelectedRow = -1;
-            rebuildRealtimeRows();
-            updateTrayTooltip();
-            triggerSegAnim(1);
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
-            if (popup && IsWindowVisible(popup)) InvalidateRect(popup, nullptr, FALSE);
-            break;
+            if (!prefs.proxyEnabled) break;
+            [[fallthrough]];
         case windowsId:
         case trayWindowsId:
-            globalMode = true;
+            globalMode = id == windowsId || id == trayWindowsId;
             if (paused) changePause();
             selectTrend({});
             refreshDailyUsage(localDay());
@@ -8351,7 +8327,7 @@ class Dashboard {
             prefs.clashEndpoint = ep;
             prefs.secretUnreadable = false; prefs.lockedSecret.clear();
             prefs.clashSecret = sec;
-            saveSettings(true, false, L"代理配置已保存并立即生效");
+            saveSettings(true, false, prefs.proxyEnabled ? L"代理配置已保存并立即生效" : L"配置已保存，开启代理流量后生效");
             break;
         }
         case resetClashId:
@@ -8360,30 +8336,12 @@ class Dashboard {
             prefs.clashSecret.clear();
             SetWindowTextW(clashEndpointBox, L"");
             SetWindowTextW(clashSecretBox, L"");
-            saveSettings(true, false, L"已恢复自动识别代理");
+            saveSettings(true, false, prefs.proxyEnabled ? L"已恢复自动识别代理" : L"开启代理流量后将自动识别");
             break;
         case autoCheckId:
             prefs.autoCheckUpdates = !prefs.autoCheckUpdates;
             saveSettings();
             InvalidateRect(autoCheckBtn, nullptr, FALSE);
-            break;
-        case saveUrlId: {
-            wchar_t uBuf[512]{};
-            GetWindowTextW(updateUrlBox, uBuf, int(std::size(uBuf)));
-            const std::wstring raw = trimWideCopy(uBuf);
-            if (!raw.empty() && !normalizeUpdateSourceUrl(raw).has_value()) {
-                setSettingsNotice(L"更新源格式无效，请输入有效的 URL 或 owner/repo", true);
-                break;
-            }
-            prefs.updateSourceUrl = raw.empty() ? kDefaultUpdateSourceUrl : raw;
-            SetWindowTextW(updateUrlBox, prefs.updateSourceUrl.c_str());
-            saveSettings(false, false, L"更新源已保存");
-            break;
-        }
-        case resetUrlId:
-            prefs.updateSourceUrl = kDefaultUpdateSourceUrl;
-            SetWindowTextW(updateUrlBox, prefs.updateSourceUrl.c_str());
-            saveSettings(false, false, L"已恢复默认更新源");
             break;
         case checkUpdateId:
             startUpdateCheck(true);
@@ -8467,6 +8425,12 @@ class Dashboard {
             else { histSortCol = lv->iSubItem; histSortDesc = (lv->iSubItem != 0); }
             updateAppHeaderSortLabels();
             getHistory(false);
+            return 0;
+        }
+        if (nm->idFrom == appsId && nm->code == LVN_GETDISPINFOW) {
+            auto& item = reinterpret_cast<NMLVDISPINFOW*>(nm)->item;
+            if ((item.mask & LVIF_IMAGE) && item.iItem >= 0 && item.iItem < int(displayedApps.size()))
+                item.iImage = appIcon(displayedApps[size_t(item.iItem)].app);
             return 0;
         }
         if (nm->idFrom == appsId && nm->code == LVN_GETINFOTIPW) {
@@ -8734,10 +8698,6 @@ class Dashboard {
         resetClashBtn = makeBtn(L"恢复默认", resetClashId);
 
         autoCheckBtn = makeBtn(L"", autoCheckId);
-        updateUrlBox = makeEdit(updateUrlId, true);
-        SetWindowTextW(updateUrlBox, prefs.updateSourceUrl.c_str());
-        saveUrlBtn = makeBtn(L"保存", saveUrlId);
-        resetUrlBtn = makeBtn(L"重置", resetUrlId);
         checkUpdateBtn = makeBtn(L"检查更新", checkUpdateId);
         downloadUpdateBtn = makeBtn(L"下载并安装", downloadUpdateId);
         browserDownloadBtn = makeBtn(L"浏览器下载", browserDownloadId);
@@ -8750,7 +8710,6 @@ class Dashboard {
         SendMessageW(searchBox, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"筛选应用名称或路径…"));
         SendMessageW(clashEndpointBox, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"127.0.0.1:7890 / http://... / \\\\.\\pipe\\..."));
         SendMessageW(clashSecretBox, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"可选 Clash/Mihomo API Secret"));
-        SendMessageW(updateUrlBox, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"https://... 或 owner/repo"));
 
         tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX | TTS_NOANIMATE | TTS_NOFADE,
@@ -8775,9 +8734,8 @@ class Dashboard {
         layout();
 
         rebuildRealtimeRows();
-        NotifyIpInterfaceChange(AF_UNSPEC,&Dashboard::networkChanged,this,FALSE,&changeHandle);
         collectThread_ = std::thread(&Dashboard::collectLoop, this,1);
-        proxyThread_ = std::thread(&Dashboard::collectLoop, this,0);
+        applyProxySetting();
         persistThread_ = std::thread(&Dashboard::persistLoop, this);
         pageThread = std::thread(&Dashboard::historyLoop, this);
         iconThread_ = std::thread(&Dashboard::iconLoop, this);
@@ -8786,7 +8744,7 @@ class Dashboard {
         SetTimer(hwnd, flushTimerId, 5000, nullptr);
         if (!probePath.empty()) {
             SetTimer(hwnd, probeTimerId, 1500, nullptr);
-        } else if (prefs.autoCheckUpdates && !prefs.updateSourceUrl.empty()) {
+        } else if (prefs.autoCheckUpdates) {
             SetTimer(hwnd, autoUpdateTimerId, 4000, nullptr);
         }
 
@@ -8821,6 +8779,9 @@ class Dashboard {
         json += "  \"uiFont\": " + fs_export::escapeJsonString(fsutil::wideToUtf8(fs_font::FontManager::instance().uiFace())) + ",\n";
         json += "  \"displayFont\": " + fs_export::escapeJsonString(fsutil::wideToUtf8(fs_font::FontManager::instance().displayFace())) + ",\n";
         json += "  \"monoFont\": " + fs_export::escapeJsonString(fsutil::wideToUtf8(fs_font::FontManager::instance().monoFace())) + ",\n";
+        json += "  \"globalMode\": " + std::string(globalMode ? "true" : "false") + ",\n";
+        json += "  \"proxyEnabled\": " + std::string(prefs.proxyEnabled ? "true" : "false") + ",\n";
+        json += "  \"proxyPolls\": " + std::to_string(diagnostics[0].polls) + ",\n";
         json += "  \"clashStatus\": " + fs_export::escapeJsonString(fsutil::wideToUtf8(modeStatus[0])) + ",\n";
         json += "  \"etwStatus\": " + fs_export::escapeJsonString(fsutil::wideToUtf8(modeStatus[1])) + "\n";
         json += "}\n";
@@ -8857,7 +8818,12 @@ class Dashboard {
         joinUpdateCheckThread();
         joinUpdateDownloadThread();
 
-        stopping.store(true, std::memory_order_release);
+        {
+            std::lock_guard guard(collectWakeLock);
+            const auto at=etwUtcNowMs();
+            for (int m=0;m<2;++m) if (!stopAt[m]) stopAt[m]=at;
+            stopping.store(true, std::memory_order_release);
+        }
         collectWakeCv.notify_all();
         iconCv.notify_all();
 
@@ -9162,7 +9128,7 @@ class Dashboard {
                 }
             } else if (wp == autoUpdateTimerId) {
                 KillTimer(hwnd, autoUpdateTimerId);
-                if (prefs.autoCheckUpdates && !prefs.updateSourceUrl.empty()) {
+                if (prefs.autoCheckUpdates) {
                     startUpdateCheck(false);
                 }
             } else if (wp == downloadAnimTimerId) {

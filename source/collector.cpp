@@ -9,6 +9,9 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
+#include <condition_variable>
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -832,63 +835,20 @@ uint16_t readBe16(const unsigned char* p) noexcept {
     return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
 }
 
-#ifndef PROCESS_TRACE_MODE_RAW_TIMESTAMP
-#define PROCESS_TRACE_MODE_RAW_TIMESTAMP 0x00001000
-#endif
-
-uint64_t qpcFrequency() noexcept {
-    static const uint64_t freq = []() -> uint64_t {
-        LARGE_INTEGER f{};
-        return (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? uint64_t(f.QuadPart) : 0ULL;
-    }();
-    return freq;
-}
-
-uint64_t qpcTicksToMs(uint64_t ticks) noexcept {
-    const uint64_t freq = qpcFrequency();
-    if (!freq) return GetTickCount64();
-    const uint64_t sec = ticks / freq;
-    const uint64_t rem = ticks % freq;
-    return sec * 1000ULL + (rem * 1000ULL) / freq;
-}
-
-uint64_t nowMonotonicMs() noexcept {
-    LARGE_INTEGER now{};
-    if (qpcFrequency() && QueryPerformanceCounter(&now) && now.QuadPart > 0) {
-        return qpcTicksToMs(uint64_t(now.QuadPart));
-    }
-    return GetTickCount64();
-}
-
-uint64_t resolveEventTimeMs(LONGLONG rawTs, uint64_t nowMs) noexcept {
-    if (rawTs <= 0) return nowMs;
-    if (qpcFrequency() > 0) {
-        const uint64_t candidate = qpcTicksToMs(uint64_t(rawTs));
-        if (candidate + 60000ULL >= nowMs && candidate <= nowMs + 500ULL) {
-            return candidate;
-        }
-    }
-    // Fallback if Windows ever delivers converted 100ns UTC FILETIME instead of raw QPC ticks.
-    FILETIME ft{};
-    GetSystemTimeAsFileTime(&ft);
-    const uint64_t nowFt = (uint64_t(ft.dwHighDateTime) << 32) | uint64_t(ft.dwLowDateTime);
-    const uint64_t tsFt = uint64_t(rawTs);
-    if (tsFt <= nowFt + 5000000ULL && nowFt <= tsFt + 600000000ULL) {
-        if (tsFt >= nowFt) return nowMs;
-        const uint64_t ageMs = (nowFt - tsFt) / 10000ULL;
-        return (nowMs > ageMs) ? (nowMs - ageMs) : 0ULL;
-    }
-    return nowMs;
-}
-
 } // namespace
 
+uint64_t etwUtcNowMs() noexcept {
+    FILETIME ft{};
+    GetSystemTimePreciseAsFileTime(&ft);
+    return ((uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 10000;
+}
+
 void EtwBucketQueue::add(uint64_t eventTimeMs, const std::wstring& path, Bytes bytes) {
-    addBucket(eventTimeMs / kBucketMs, path, bytes);
+    if (eventTimeMs >= startMs_) addBucket(eventTimeMs / kBucketMs, path, bytes);
 }
 
 void EtwBucketQueue::addBucket(uint64_t bucketIndex, const std::wstring& path, Bytes bytes) {
-    if (!bytes.total()) return;
+    if (closed_ || bucketIndex < startMs_ / kBucketMs || !bytes.total()) return;
     if (buckets_.size() >= kMaxPendingBuckets && !buckets_.contains(bucketIndex)) {
         // Bound memory when a mode is unpolled for an extended period while preserving 100% byte conservation.
         auto first = buckets_.begin();
@@ -907,44 +867,57 @@ void EtwBucketQueue::addBucket(uint64_t bucketIndex, const std::wstring& path, B
     buckets_[bucketIndex][path] += bytes;
 }
 
-Tally EtwBucketQueue::drain(uint64_t nowMs, double* spanSecondsOut) {
-    if (spanSecondsOut) *spanSecondsOut = 0.0;
-    const uint64_t cutoffMs = (nowMs > kGuardMs) ? (nowMs - kGuardMs) : 0ULL;
-    const uint64_t cutoffBucket = cutoffMs / kBucketMs;
+Tally EtwBucketQueue::drain(uint64_t nowMs, double* span, EtwWindow* window) {
+    const auto cutoff = nowMs > kGuardMs ? nowMs - kGuardMs : 0;
+    return takeUntil(std::max(startMs_,cutoff / kBucketMs * kBucketMs),span,window);
+}
+
+Tally EtwBucketQueue::finish(uint64_t stopMs, double* span, EtwWindow* window) {
+    auto out = takeUntil(stopMs, span, window);
+    closed_ = true;
+    buckets_.clear();
+    return out;
+}
+
+Tally EtwBucketQueue::takeUntil(uint64_t endMs, double* span, EtwWindow* window) {
+    if (window) *window = {};
+    if (span) *span = 0.0;
+    if (closed_) return {};
+    if (window) window->throughMs = endMs;
+    if (span && hasCutoff_ && endMs > lastCutoffMs_) *span = double(endMs - lastCutoffMs_) / 1000.0;
+    lastCutoffMs_ = endMs;
+    hasCutoff_ = true;
 
     Tally out;
     auto it = buckets_.begin();
-    while (it != buckets_.end() && it->first < cutoffBucket) {
-        for (const auto& [app, amount] : it->second) {
-            if (amount.total()) out[app] += amount;
+    while (it != buckets_.end() && it->first * kBucketMs < endMs) {
+        const uint64_t ms = it->first * kBucketMs;
+        if (window) {
+            auto& parts = window->minutes;
+            if (parts.empty() || parts.back().utcMs / 60000 != ms / 60000)
+                parts.push_back({ms, std::move(it->second)});
+            else {
+                parts.back().utcMs = ms;
+                for (const auto& [app,b] : it->second) parts.back().bytes[app] += b;
+            }
+        } else {
+            for (const auto& [app,b] : it->second) out[app] += b;
         }
         it = buckets_.erase(it);
     }
-
-    if (hasCutoff_) {
-        if (cutoffBucket > lastCutoffBucket_) {
-            if (spanSecondsOut) {
-                *spanSecondsOut = double(cutoffBucket - lastCutoffBucket_) * (double(kBucketMs) / 1000.0);
-            }
-            lastCutoffBucket_ = cutoffBucket;
-        }
-    } else {
-        lastCutoffBucket_ = cutoffBucket;
-        hasCutoff_ = true;
+    if (window) {
+        for (const auto& part : window->minutes)
+            for (const auto& [app,b] : part.bytes) out[app] += b;
     }
     return out;
 }
 
 void EtwBucketQueue::reset(uint64_t nowMs) {
     buckets_.clear();
-    if (nowMs > 0) {
-        const uint64_t cutoffMs = (nowMs > kGuardMs) ? (nowMs - kGuardMs) : 0ULL;
-        lastCutoffBucket_ = cutoffMs / kBucketMs;
-        hasCutoff_ = true;
-    } else {
-        lastCutoffBucket_ = 0;
-        hasCutoff_ = false;
-    }
+    startMs_ = nowMs;
+    lastCutoffMs_ = nowMs;
+    hasCutoff_ = nowMs != 0;
+    closed_ = false;
 }
 
 namespace {
@@ -956,12 +929,21 @@ struct KernelEtwHub {
     std::thread consumer;
     std::atomic<ULONG> stopped{0};
     std::atomic<bool> excludeLoopback{true};
+    mutable std::mutex sessionLock;
+    struct Capture {
+        std::atomic<uint64_t> since{}, until{UINT64_MAX};
+        bool accepts(uint64_t time, uint64_t start) const {
+            return time >= start && time < until.load(std::memory_order_acquire);
+        }
+    } globalCapture, proxyCapture;
 
     std::atomic<uint64_t> proxyRulesVersion{0};
     std::mutex rulesLock;
     std::shared_ptr<const ProxyMatchRules> sharedRules;
 
     bool queryLoss(ULONG& events, ULONG& buffers) const {
+        std::lock_guard guard(sessionLock);
+        if (!session) return false;
         EtwProperties properties{};
         properties.data.Wnode.BufferSize = sizeof(properties);
         properties.data.LoggerNameOffset = offsetof(EtwProperties, name);
@@ -976,7 +958,7 @@ struct KernelEtwHub {
         ULONGLONG at{};
     };
     struct LocalBucket {
-        uint64_t bucket{};
+        uint64_t bucket{}, start{};
         std::unordered_map<DWORD, Bytes> byPid;
     };
     // Consumer-thread-only state (no mutex required on per-packet hot path).
@@ -989,21 +971,23 @@ struct KernelEtwHub {
     ULONGLONG lastFlush{};
 
     std::mutex lock;
+    std::condition_variable bufferDone;
+    ULONG buffersRead{};
     EtwBucketQueue globalQueue;
     EtwBucketQueue proxyQueue;
 
     explicit KernelEtwHub(bool excludeLoopbackInitial)
         : excludeLoopback(excludeLoopbackInitial), lastFlush(GetTickCount64()) {
-        const uint64_t nowMs = nowMonotonicMs();
+        const uint64_t nowMs = etwUtcNowMs();
         globalQueue.reset(nowMs);
         proxyQueue.reset(nowMs);
     }
 
-    static std::unordered_map<DWORD, Bytes>& bucketMapFor(std::vector<LocalBucket>& list, uint64_t bucket) {
+    static std::unordered_map<DWORD, Bytes>& bucketMapFor(std::vector<LocalBucket>& list, uint64_t bucket, uint64_t start) {
         for (auto it = list.rbegin(); it != list.rend(); ++it) {
-            if (it->bucket == bucket) return it->byPid;
+            if (it->bucket == bucket && it->start == start) return it->byPid;
         }
-        list.push_back(LocalBucket{bucket, {}});
+        list.push_back(LocalBucket{bucket, start, {}});
         return list.back().byPid;
     }
 
@@ -1024,7 +1008,6 @@ struct KernelEtwHub {
 
     void clearProxyRules() {
         setProxyRules(nullptr);
-        resetProxy();
     }
 
     void resolvePidToCache(DWORD pid, ULONGLONG now) {
@@ -1058,6 +1041,7 @@ struct KernelEtwHub {
         {
             std::lock_guard guard(lock);
             for (const auto& lb : localGlobalBuckets) {
+                if (lb.start != globalCapture.since.load()) continue;
                 for (const auto& [pid, b] : lb.byPid) {
                     const auto it = cache.find(pid);
                     if (it != cache.end()) {
@@ -1066,6 +1050,7 @@ struct KernelEtwHub {
                 }
             }
             for (const auto& lb : localProxyBuckets) {
+                if (lb.start != proxyCapture.since.load()) continue;
                 for (const auto& [pid, b] : lb.byPid) {
                     const auto it = cache.find(pid);
                     if (it != cache.end() && !engine(it->second.path)) {
@@ -1082,7 +1067,12 @@ struct KernelEtwHub {
 
     static ULONG WINAPI buffer(EVENT_TRACE_LOGFILEW* file) {
         auto* self = static_cast<KernelEtwHub*>(file->Context);
-        try { self->flushLocal(GetTickCount64()); } catch (...) {}
+        try {
+            self->flushLocal(GetTickCount64());
+            std::lock_guard guard(self->lock);
+            self->buffersRead = file->BuffersRead;
+        } catch (...) {}
+        self->bufferDone.notify_all();
         return TRUE;
     }
 
@@ -1121,6 +1111,8 @@ struct KernelEtwHub {
         const bool isSend = (code == 10 || code == 26);
         const auto* u = reinterpret_cast<const unsigned char*>(raw);
 
+        const auto proxyStart = self->proxyCapture.since.load(std::memory_order_acquire);
+        const auto globalStart = self->globalCapture.since.load(std::memory_order_acquire);
         bool matchedProxy = false;
         const uint64_t ver = self->proxyRulesVersion.load(std::memory_order_acquire);
         if (ver != self->localRulesVersion) {
@@ -1151,18 +1143,24 @@ struct KernelEtwHub {
 
         if (!countGlobal && !matchedProxy) return;
 
-        const uint64_t nowMs = nowMonotonicMs();
-        const uint64_t eventMs = resolveEventTimeMs(header.TimeStamp.QuadPart, nowMs);
+        // ProcessTrace converts the QPC clock to UTC FILETIME. Quantize only
+        // after conversion so a 100 ms bucket never straddles a minute boundary.
+        const auto stamp = header.TimeStamp.QuadPart;
+        if (stamp <= 0) return;
+        const uint64_t eventMs = uint64_t(stamp) / 10000;
+        countGlobal &= self->globalCapture.accepts(eventMs, globalStart);
+        matchedProxy &= self->proxyCapture.accepts(eventMs, proxyStart);
+        if (!countGlobal && !matchedProxy) return;
         const uint64_t bucketIdx = eventMs / EtwBucketQueue::kBucketMs;
 
         try {
             if (countGlobal) {
-                auto& acc = bucketMapFor(self->localGlobalBuckets, bucketIdx)[pid];
+                auto& acc = bucketMapFor(self->localGlobalBuckets, bucketIdx, globalStart)[pid];
                 if (isSend) acc.up += size;
                 else acc.down += size;
             }
             if (matchedProxy) {
-                auto& pacc = bucketMapFor(self->localProxyBuckets, bucketIdx)[pid];
+                auto& pacc = bucketMapFor(self->localProxyBuckets, bucketIdx, proxyStart)[pid];
                 if (isSend) pacc.up += size;
                 else pacc.down += size;
             }
@@ -1220,7 +1218,7 @@ struct KernelEtwHub {
 
         EVENT_TRACE_LOGFILEW log{};
         log.LoggerName = name.data();
-        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
+        log.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         log.Context = this;
         log.EventRecordCallback = event;
         log.BufferCallback = buffer;
@@ -1232,7 +1230,7 @@ struct KernelEtwHub {
             return false;
         }
 
-        const uint64_t nowMs = nowMonotonicMs();
+        const uint64_t nowMs = etwUtcNowMs();
         {
             std::lock_guard guard(lock);
             globalQueue.reset(nowMs);
@@ -1262,6 +1260,7 @@ struct KernelEtwHub {
         if (accessDeniedOut) *accessDeniedOut = false;
         std::lock_guard guard(hubMutex);
         if (auto existing = activeHub.lock()) {
+            std::lock_guard lifecycle(existing->sessionLock);
             if (existing->stopped.load(std::memory_order_acquire) == 0) {
                 if (updateExcludeLoopback) {
                     existing->excludeLoopback.store(excludeLoopbackInitial, std::memory_order_relaxed);
@@ -1276,44 +1275,77 @@ struct KernelEtwHub {
     }
 
     void close() {
+        std::lock_guard lifecycle(sessionLock);
         if (session) {
-            EtwProperties stopProps{};
-            stopProps.data.Wnode.BufferSize = sizeof(EtwProperties);
-            stopProps.data.LoggerNameOffset = offsetof(EtwProperties, name);
-            ControlTraceW(session, name.c_str(), &stopProps.data, EVENT_TRACE_CONTROL_STOP);
+            EtwProperties props{};
+            props.data.Wnode.BufferSize = sizeof(props);
+            props.data.LoggerNameOffset = offsetof(EtwProperties, name);
+            auto rc = ControlTraceW(session, name.c_str(), &props.data, EVENT_TRACE_CONTROL_STOP);
             session = 0;
+            // A successful STOP lets ProcessTrace deliver the remaining buffers.
+            if (rc == ERROR_SUCCESS && consumer.joinable()) consumer.join();
         }
         if (trace != INVALID_PROCESSTRACE_HANDLE) {
             CloseTrace(trace);
             trace = INVALID_PROCESSTRACE_HANDLE;
         }
         if (consumer.joinable()) consumer.join();
+        stopped.store(1, std::memory_order_release);
     }
 
     ~KernelEtwHub() { close(); }
 
-    Tally takeGlobal(double* spanSecondsOut = nullptr) {
-        const uint64_t nowMs = nowMonotonicMs();
-        std::lock_guard guard(lock);
-        return globalQueue.drain(nowMs, spanSecondsOut);
+    // Switching just the proxy source must leave the global ETW session running.
+    // Ask for delivery of buffered packets and let the consumer publish its PID maps.
+    void flushShared() {
+        EtwProperties props{};
+        props.data.Wnode.BufferSize = sizeof(props);
+        props.data.LoggerNameOffset = offsetof(EtwProperties, name);
+        {
+            std::lock_guard lifecycle(sessionLock);
+            if (!session || ControlTraceW(session, name.c_str(), &props.data, EVENT_TRACE_CONTROL_FLUSH) != ERROR_SUCCESS)
+                return;
+        }
+        std::unique_lock guard(lock);
+        bufferDone.wait_for(guard, std::chrono::milliseconds(EtwBucketQueue::kGuardMs), [&] {
+            return stopped.load() || buffersRead >= props.data.BuffersWritten;
+        });
     }
 
-    Tally takeProxy(double* spanSecondsOut = nullptr) {
-        const uint64_t nowMs = nowMonotonicMs();
-        std::lock_guard guard(lock);
-        return proxyQueue.drain(nowMs, spanSecondsOut);
+    Tick take(bool global, Basis basis, uint64_t end = 0, bool stopSession = false) {
+        if (end) {
+            if (stopSession) {
+                // Either worker can win the shutdown race. Fence both streams
+                // before STOP delivers the session's final buffers.
+                globalCapture.until.store(end, std::memory_order_release);
+                proxyCapture.until.store(end, std::memory_order_release);
+                close();
+            } else {
+                auto& capture = global ? globalCapture : proxyCapture;
+                capture.until.store(end, std::memory_order_release);
+                flushShared();
+            }
+        }
+        Tick tick{};
+        tick.basis = basis;
+        tick.live = true;
+        {
+            std::lock_guard guard(lock);
+            auto& q = global ? globalQueue : proxyQueue;
+            tick.bytes = end ? q.finish(end, &tick.spanSeconds, &tick.etw)
+                             : q.drain(etwUtcNowMs(), &tick.spanSeconds, &tick.etw);
+        }
+        if (!global) for (const auto& [_, b] : tick.bytes) tick.external += b;
+        return tick;
     }
 
-    void resetGlobal() {
-        const uint64_t nowMs = nowMonotonicMs();
+    void begin(bool global) {
         std::lock_guard guard(lock);
-        globalQueue.reset(nowMs);
-    }
-
-    void resetProxy() {
-        const uint64_t nowMs = nowMonotonicMs();
-        std::lock_guard guard(lock);
-        proxyQueue.reset(nowMs);
+        auto& capture = global ? globalCapture : proxyCapture;
+        const auto start = etwUtcNowMs();
+        capture.since.store(start, std::memory_order_release);
+        capture.until.store(UINT64_MAX, std::memory_order_release);
+        (global ? globalQueue : proxyQueue).reset(start);
     }
 };
 
@@ -1677,15 +1709,12 @@ std::optional<Snapshot> parseMihomoSnapshotJson(const std::string& body, std::ws
             if (proc.empty()) proc = jsonText(m, "process");
             std::string destination = jsonText(m, "destinationIP");
             const auto& chainsField = field(item, "chains");
-            bool external = false;
-            if (chainsField.is_array()) {
-                std::vector<std::string> chains;
-                chains.reserve(chainsField.size());
-                for (const auto& entry : chainsField) {
-                    if (entry.is_string()) chains.push_back(entry.get<std::string>());
-                }
-                if (chains.empty()) sample.basis = Basis::destination;
-                external = proxiedChain(chains);
+            // Only the terminal outbound is authoritative. Other entries are group names.
+            const auto* terminal = chainsField.is_array() && !chainsField.empty()
+                ? chainsField.front().get_ptr<const std::string*>() : nullptr;
+            bool external;
+            if (terminal && terminal->find_first_not_of(" \t\r\n") != std::string::npos) {
+                external = proxiedChain({*terminal});
             } else {
                 sample.basis = Basis::destination;
                 external = externalDestination(destination, jsonText(m, "host"));
@@ -2289,6 +2318,36 @@ struct Collector::Impl {
     std::shared_ptr<KernelEtwHub> etw;
     EtwLossCounts etwLoss;
     bool ownsProxyEtwRules{};
+    Basis etwBasis{Basis::port};
+    Tick tail{};
+
+    Tick finishEtw(uint64_t end, bool stopSession) {
+        if (!etw) return {};
+        auto pending = etw->take(global, global ? Basis::global : etwBasis, end, stopSession);
+        if (ownsProxyEtwRules) etw->clearProxyRules();
+        ownsProxyEtwRules = false;
+        etwLoss = {};
+        etw.reset();
+        return pending;
+    }
+
+    Tick readEtw(Basis basis, std::wstring status) {
+        etwBasis = basis;
+        auto tick = etw->take(global, basis);
+        ULONG events{}, buffers{};
+        const bool known = etw->queryLoss(events, buffers);
+        tick.coverageComplete = known && etwLoss.observe(events, buffers);
+        tick.timeouts = timeouts;
+        if (global) {
+            if (!known) status = L"Windows 全机 · 无法读取 ETW 丢失统计";
+            else if (events || buffers) status = L"Windows 全机 · ETW 丢失 " + std::to_wstring(events) +
+                L" 个事件 / " + std::to_wstring(buffers) + L" 个缓冲区";
+        } else if (known && (events || buffers)) {
+            status += L"（ETW 丢失 " + std::to_wstring(events) + L"）";
+        }
+        tick.status = std::move(status);
+        return tick;
+    }
 
     ULONGLONG idleDelay{kEnvRefreshMs};
     unsigned timeouts{};
@@ -2303,12 +2362,7 @@ struct Collector::Impl {
         return {std::move(bytes),label,true,external,true,0,snapshot.basis,timeouts};
     }
     void clearProxyEtwState() {
-        if (ownsProxyEtwRules && etw) {
-            etw->clearProxyRules();
-        }
-        ownsProxyEtwRules = false;
-        etwLoss = {};
-        if (!global) etw.reset();
+        if (!global && etw) tail = finishEtw(etwUtcNowMs(), false);
     }
 
     ~Impl() {
@@ -2322,6 +2376,14 @@ Collector::Collector(bool global, CollectorOptions options)
     : p_(new Impl{global, std::move(options), {}, std::nullopt, {}, 0, 0, false, {}, {}, {}, {}, {}, {}, false}) {}
 
 Collector::~Collector() { delete p_; }
+
+Tick Collector::takeTail() {
+    return std::exchange(p_->tail, {});
+}
+
+Tick Collector::finish(uint64_t stopMs, bool stopSession) {
+    return p_->finishEtw(stopMs, stopSession);
+}
 
 void Collector::updateOptions(const CollectorOptions& options) {
     if (options.clash.endpoint != p_->options.clash.endpoint ||
@@ -2368,7 +2430,7 @@ Tick Collector::poll() {
                                     : std::move(err), false, {}};
                             }
                             p_->etwLoss = {};
-                            p_->etw->resetProxy();
+                            p_->etw->begin(false);
                         }
                         p_->etw->setProxyRules(std::move(rules));
                         p_->ownsProxyEtwRules = true;
@@ -2377,18 +2439,7 @@ Tick Collector::poll() {
                         p_->clearProxyEtwState();
                         return {{}, L"代理采集会话已停止：" + std::to_wstring(stopped), false, {}};
                     }
-                    double spanSec = 0.0;
-                    Tally bytes = p_->etw->takeProxy(&spanSec);
-                    ULONG events{}, buffers{};
-                    const bool known = p_->etw->queryLoss(events, buffers);
-                    const bool complete = known && p_->etwLoss.observe(events, buffers);
-                    Bytes totalProxied{};
-                    for (const auto& [k, v] : bytes) totalProxied += v;
-                    std::wstring status = formatHostPort(*target);
-                    if (known && (events || buffers)) {
-                        status += L"（ETW 丢失 " + std::to_wstring(events) + L"）";
-                    }
-                    return {std::move(bytes), std::move(status), true, totalProxied, complete, spanSec, Basis::port};
+                    return p_->readEtw(Basis::port, formatHostPort(*target));
                 }
 
                 // Explicit Clash/Mihomo pipe or HTTP API (or invalid scheme error)
@@ -2492,7 +2543,7 @@ Tick Collector::poll() {
                             : std::move(err), false, {}};
                     }
                     p_->etwLoss = {};
-                    p_->etw->resetProxy();
+                    p_->etw->begin(false);
                     envRefreshed = true;
                 }
                 if (const ULONG stopped = p_->etw->stopped.load(std::memory_order_acquire)) {
@@ -2503,20 +2554,9 @@ Tick Collector::poll() {
                     p_->etw->setProxyRules(std::make_shared<ProxyMatchRules>(p_->cachedEnv.rules));
                     p_->ownsProxyEtwRules = true;
                 }
-                double spanSec = 0.0;
-                Tally bytes = p_->etw->takeProxy(&spanSec);
-                ULONG events{}, buffers{};
-                const bool known = p_->etw->queryLoss(events, buffers);
-                const bool complete = known && p_->etwLoss.observe(events, buffers);
-                Bytes totalProxied{};
-                for (const auto& [k, v] : bytes) totalProxied += v;
-                std::wstring status = p_->cachedEnv.label.empty() ? L"代理流量" : p_->cachedEnv.label;
-                if (known && (events || buffers)) {
-                    status += L"（ETW 丢失 " + std::to_wstring(events) + L"）";
-                }
-                const auto& match=p_->cachedEnv.rules;
-                auto source=match.tunIps.empty()?Basis::port:match.endpoints.empty()?Basis::tun:Basis::mixed;
-                return {std::move(bytes), std::move(status), true, totalProxied, complete, spanSec,source,p_->timeouts};
+                const auto& match = p_->cachedEnv.rules;
+                const auto basis = match.tunIps.empty() ? Basis::port : match.endpoints.empty() ? Basis::tun : Basis::mixed;
+                return p_->readEtw(basis, p_->cachedEnv.label.empty() ? L"代理流量" : p_->cachedEnv.label);
             }
 
             p_->clearProxyEtwState();
@@ -2535,23 +2575,14 @@ Tick Collector::poll() {
                 return {{}, std::move(err), false, {}};
             }
             p_->etwLoss = {};
-            p_->etw->resetGlobal();
+            p_->etw->begin(true);
         }
         if (const ULONG stopped = p_->etw->stopped.load(std::memory_order_acquire)) {
+            p_->tail = p_->finishEtw(etwUtcNowMs(), false);
             reset();
-            p_->etw.reset();
             return {{}, L"Windows 采集会话已停止：" + std::to_wstring(stopped), false, {}};
         }
-        double spanSec = 0.0;
-        Tally bytes = p_->etw->takeGlobal(&spanSec);
-        ULONG events{}, buffers{};
-        const bool known = p_->etw->queryLoss(events, buffers);
-        const bool complete = known && p_->etwLoss.observe(events, buffers);
-        std::wstring status = L"Windows 全机 · TCP / UDP";
-        if (!known) status = L"Windows 全机 · 无法读取 ETW 丢失统计";
-        else if (events || buffers) status = L"Windows 全机 · ETW 丢失 " + std::to_wstring(events) +
-            L" 个事件 / " + std::to_wstring(buffers) + L" 个缓冲区";
-        return {std::move(bytes), std::move(status), true, {}, complete, spanSec,Basis::global};
+        return p_->readEtw(Basis::global, L"Windows 全机 · TCP / UDP");
     } catch (const std::exception&) {
         return {{}, L"采集暂不可用", false, {}};
     }
@@ -2567,8 +2598,5 @@ void Collector::reset() {
     p_->counter = {};
     p_->pidCache.clear();
     p_->etwLoss = {};
-    if (p_->etw) {
-        if (p_->global) p_->etw->resetGlobal();
-        else p_->etw->resetProxy();
-    }
+    if (p_->etw) p_->tail = p_->finishEtw(etwUtcNowMs(), false);
 }

@@ -11,6 +11,7 @@ struct Rule {
     std::wstring alias, group;
     bool pinned{};
     unsigned dailyMiB{};
+    friend bool operator==(const Rule&, const Rule&) = default;
 };
 struct Options {
     int defaultSort{4}, speedUnit{}, windowMinutes{1}, resetDay{1}, cycleDays{}, anchor{}, adjustmentCycle{}, alertCycle{}, alerted{};

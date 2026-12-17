@@ -327,7 +327,6 @@ Preferences readPreferences(const std::wstring& directory, bool checkAutostart) 
                 if (auto days = parseIniInt(val)) p.retention = *days;
             } else if (key == L"elevateonlaunch") p.elevateOnLaunch = parseIniBool(val, p.elevateOnLaunch);
             else if (key == L"autocheckupdates") p.autoCheckUpdates = parseIniBool(val, p.autoCheckUpdates);
-            else if (key == L"updatesourceurl") p.updateSourceUrl = sanitizeIniValue(unquoteIniValue(val));
             else if (key == L"skippedversion") p.skippedVersion = sanitizeIniValue(unquoteIniValue(val));
             else if (key == L"clashendpoint" || key == L"proxyendpoint") p.clashEndpoint = sanitizeIniValue(unquoteIniValue(val));
             else if (key == L"insights") p.insights = decodeOptions(val);
@@ -340,6 +339,7 @@ Preferences readPreferences(const std::wstring& directory, bool checkAutostart) 
                 p.legacySecret = true;
                 if (!protectedKey) p.clashSecret = sanitizeIniValue(unquoteIniValue(val));
             }
+            else if (key == L"proxyenabled") p.proxyEnabled = parseIniBool(val, p.proxyEnabled);
             else if (key == L"etwexcludeloopback") p.etwExcludeLoopback = parseIniBool(val, p.etwExcludeLoopback);
             else if (key == L"thememode") p.themeMode = parseThemeMode(val, p.themeMode);
             else if (key == L"glassmode") p.glassMode = parseIniBool(val, p.glassMode);
@@ -347,7 +347,6 @@ Preferences readPreferences(const std::wstring& directory, bool checkAutostart) 
             else if (key == L"enablediaglog") p.enableDiagLog = parseIniBool(val, p.enableDiagLog);
         }
     }
-    if (fsutil::trimWide(p.updateSourceUrl).empty()) p.updateSourceUrl = kDefaultUpdateSourceUrl;
     if (p.retention != 0 && p.retention != 30 && p.retention != 90 && p.retention != 180 && p.retention != 365) p.retention = 90;
     p.themeMode = std::clamp(p.themeMode, 0, 2);
     p.autostart = checkAutostart ? registeredStartup() : false;
@@ -369,10 +368,10 @@ bool savePreferences(const std::wstring& directory, Preferences p, DWORD* error)
         "\r\nRetention=" + std::to_string(p.retention) +
         "\r\nElevateOnLaunch=" + std::to_string(p.elevateOnLaunch ? 1 : 0) +
         "\r\nAutoCheckUpdates=" + std::to_string(p.autoCheckUpdates ? 1 : 0) +
-        "\r\nUpdateSourceUrl=" + fsutil::wideToUtf8(sanitizeIniValue(p.updateSourceUrl)) +
         "\r\nSkippedVersion=" + fsutil::wideToUtf8(sanitizeIniValue(p.skippedVersion)) +
         "\r\nClashEndpoint=" + fsutil::wideToUtf8(sanitizeIniValue(p.clashEndpoint)) +
         "\r\nClashSecretDPAPI=" + cipher + "\r\nInsights=" + encodeOptions(p.insights) +
+        "\r\nProxyEnabled=" + std::to_string(p.proxyEnabled ? 1 : 0) +
         "\r\nEtwExcludeLoopback=" + std::to_string(p.etwExcludeLoopback ? 1 : 0) +
         "\r\nThemeMode=" + std::to_string(p.themeMode) +
         "\r\nGlassMode=" + std::to_string(p.glassMode ? 1 : 0) +

@@ -17,6 +17,8 @@
 #include <cwctype>
 #include <exception>
 #include <iterator>
+#include <thread>
+#include <utility>
 #include <limits>
 #include <string_view>
 #include <vector>
@@ -1514,6 +1516,15 @@ UpdateCheckResult parseUpdateManifestJson(
     if (shaRaw.empty()) shaRaw = jsonString(root, "sha256sum");
     if (shaRaw.empty()) shaRaw = jsonString(root, "hash");
     result.sha256 = normalizeSha256Hex(shaRaw);
+    // GitHub publishes the digest on each asset. Never use another asset's hash.
+    if (auto assets=root.find("assets"); assets!=root.end() && assets->is_array()) {
+        for (const auto& asset:*assets) {
+            if (!asset.is_object() || jsonString(asset,"browser_download_url")!=result.downloadUrl) continue;
+            const auto digest=jsonString(asset,"digest");
+            if (digest.starts_with(L"sha256:")) result.sha256=normalizeSha256Hex(std::wstring_view(digest).substr(7));
+            break;
+        }
+    }
 
     if (compareSemVer(*parsedLatest, parsedCurrent) > 0) {
         result.status = UpdateStatus::UpdateAvailable;
@@ -2588,6 +2599,98 @@ bool isUpdaterHelperCommandLine(const wchar_t* cmdLine) {
     return found;
 }
 
+namespace {
+// Probe the actual asset, including redirects. Stop the losing request as soon
+// as either path delivers the PE magic bytes. No second full payload is staged.
+bool preferAlternate(const std::wstring& direct, const std::wstring& alternate, int timeoutMs) {
+    const auto& api=winHttpApi();
+    if (!api.ready) return false;
+    const int budget=std::clamp(timeoutMs,500,3000);
+    const auto deadline=GetTickCount64()+budget;
+    std::atomic<bool> won{};
+    bool useAlternate=false;
+    auto probe=[&](const std::wstring& url,bool second) {
+        const auto parsed=parseHttpUrl(url);
+        if (!parsed || !isHttpsOrLoopbackUrl(url)) return;
+        WinHttpAsyncRequest req;
+        WinHttpAsyncRequest::OpenError error;
+        const wchar_t* accepts[]={L"application/octet-stream",L"*/*",nullptr};
+        DWORD code{},err{},size{};
+        if (!req.open(api,*parsed,budget,false,accepts,L"Range: bytes=0-1\r\nCache-Control: no-cache\r\n",error) ||
+            req.sendAndWait(&won,deadline,err)!=WaitOutcome::Completed ||
+            req.receiveHeadersAndWait(&won,deadline,err)!=WaitOutcome::Completed ||
+            !req.queryStatusCode(code,err) || (code!=200 && code!=206)) return;
+        size_t got=0;
+        while (got<2) {
+            if (req.readChunkAndWait(&won,deadline,size,err)!=WaitOutcome::Completed || !size) return;
+            for (DWORD i=0;i<size && got<2;++i,++got)
+                if (req.readDataPtr()[i]!="MZ"[got]) return;
+        }
+        if (!won.exchange(true)) useAlternate=second;
+    };
+    std::jthread other([&]{probe(alternate,true);});
+    probe(direct,false);
+    other.join();
+    return useAlternate;
+}
+} // namespace
+
+UpdateCheckResult chooseOfficialRelease(UpdateCheckResult direct,UpdateCheckResult github) {
+    auto reject=[](UpdateCheckResult& r,const wchar_t* reason) {
+        r.status=UpdateStatus::ParseError;
+        r.message=reason;
+        r.errorDetail=reason;
+        r.directExecutable=false;
+        r.downloadUrl.clear();
+        r.alternateUrl.clear();
+        r.pageUrl.clear();
+    };
+    auto valid=[&](UpdateCheckResult& r,bool fromGitHub) {
+        if (r.status!=UpdateStatus::UpdateAvailable && r.status!=UpdateStatus::UpToDate) return false;
+        auto v=parseSemVer(r.latestVersion);
+        if (!v || v->isPrerelease()) {
+            reject(r,L"更新源没有提供有效的稳定版本");
+            return false;
+        }
+        if (r.status==UpdateStatus::UpToDate) return true;
+        const auto file=L"FlowScope-v"+v->toString()+L".exe";
+        const std::wstring expected=fromGitHub ? kGitHubReleaseBase+v->toString()+L"/"+file : kDirectReleaseBase+file;
+        r.sha256=normalizeSha256Hex(r.sha256);
+        r.alternateUrl.clear();
+        if (r.downloadUrl!=expected || r.sha256.empty() || !r.directExecutable || !r.isHttpsDownload) {
+            reject(r,L"官方更新地址或 SHA-256 校验信息无效");
+            return false;
+        }
+        return true;
+    };
+    if (direct.status==UpdateStatus::Cancelled) return direct;
+    if (github.status==UpdateStatus::Cancelled) return github;
+    const bool a=valid(direct,false), b=valid(github,true);
+    if (!a && !b) {
+        direct.errorDetail=L"直连："+direct.errorDetail+L"\nGitHub："+github.errorDetail;
+        return direct;
+    }
+    if (!a) return direct.status==UpdateStatus::ParseError && !direct.latestVersion.empty() &&
+                   isNewerVersion(direct.latestVersion,github.latestVersion) ? direct : github;
+    if (!b) return github.status==UpdateStatus::ParseError && !github.latestVersion.empty() &&
+                   isNewerVersion(github.latestVersion,direct.latestVersion) ? github : direct;
+    if (isNewerVersion(github.latestVersion,direct.latestVersion)) return github;
+    if (isSameVersion(github.latestVersion,direct.latestVersion) && direct.status==UpdateStatus::UpdateAvailable) {
+        if (direct.sha256!=github.sha256)
+            reject(direct,L"相同版本的直连与 GitHub 文件校验值不一致，已暂停更新");
+        else direct.alternateUrl=github.downloadUrl;
+    }
+    return direct;
+}
+
+UpdateCheckResult checkOfficialUpdates(const std::atomic<bool>* cancel) {
+    UpdateCheckResult github;
+    std::jthread other([&]{github=checkForUpdatesIsolated(kGitHubUpdateSourceUrl,kAppVersion,cancel,8000);});
+    auto direct=checkForUpdatesIsolated(kDefaultUpdateSourceUrl,kAppVersion,cancel,8000);
+    other.join();
+    return chooseOfficialRelease(std::move(direct),std::move(github));
+}
+
 int runUpdaterHelperFromCommandLine(const wchar_t* cmdLine) {
     if (!cmdLine || !*cmdLine) return 1;
     int argc = 0;
@@ -2595,7 +2698,7 @@ int runUpdaterHelperFromCommandLine(const wchar_t* cmdLine) {
     if (!argv) return 1;
 
     enum class Mode { None, Apply, Check, Download } mode = Mode::None;
-    std::wstring url;
+    std::wstring url, alternate;
     std::wstring current = kAppVersion;
     std::wstring expectedSha256;
     int timeoutMs = 0;
@@ -2606,6 +2709,7 @@ int runUpdaterHelperFromCommandLine(const wchar_t* cmdLine) {
         else if (arg == L"--helper-check-update") mode = Mode::Check;
         else if (arg == L"--helper-download-update") mode = Mode::Download;
         else if (arg == L"--url" && i + 1 < argc) url = argv[++i];
+        else if (arg == L"--alternate" && i + 1 < argc) alternate = argv[++i];
         else if (arg == L"--current" && i + 1 < argc) current = argv[++i];
         else if (arg == L"--sha256" && i + 1 < argc) expectedSha256 = argv[++i];
         else if (arg == L"--timeout" && i + 1 < argc) {
@@ -2670,12 +2774,26 @@ int runUpdaterHelperFromCommandLine(const wchar_t* cmdLine) {
             });
         };
 
-        const auto r = downloadUpdatePackageInternal(
-            url, expectedSha256, onProgress, nullptr, timeoutMs > 0 ? timeoutMs : 15000, onStagingDir);
+        const bool mirrored = !alternate.empty() && url!=alternate &&
+            !normalizeSha256Hex(expectedSha256).empty() && isHttpsOrLoopbackUrl(url) && isHttpsOrLoopbackUrl(alternate);
+        bool second = mirrored && preferAlternate(url,alternate,timeoutMs);
+        auto download=[&] {
+            return downloadUpdatePackageInternal(second ? alternate : url, expectedSha256, onProgress,
+                nullptr, timeoutMs > 0 ? timeoutMs : 15000, onStagingDir);
+        };
+        auto r=download();
+        // A transport failure may switch lines. Never bypass an integrity failure.
+        if (mirrored && (r.status==DownloadStatus::NetworkError || r.status==DownloadStatus::HttpError)) {
+            second=!second;
+            emittedZero=false;
+            lastEmittedBytes=0;
+            r=download();
+        }
 
         writeStdoutLine(Json{
             {"type", "result"},
             {"status", downloadStatusToString(r.status)},
+            {"usedAlternate", second},
             {"filePath", wideToUtf8(r.filePath)},
             {"sha256", wideToUtf8(r.sha256)},
             {"bytesDownloaded", r.bytesDownloaded},
@@ -2855,7 +2973,8 @@ UpdateDownloadResult downloadUpdatePackageIsolated(
     const std::wstring& expectedSha256,
     const DownloadProgressCallback& onProgress,
     const std::atomic<bool>* cancel,
-    int timeoutMs) {
+    int timeoutMs,
+    const std::wstring& alternateUrl) {
     UpdateDownloadResult result;
 
     if (cancel && cancel->load(std::memory_order_acquire)) {
@@ -2893,6 +3012,8 @@ UpdateDownloadResult downloadUpdatePackageIsolated(
     std::wstring args =
         L"--helper-download-update --url " + quoteWindowsArg(url) +
         L" --timeout " + std::to_wstring(timeoutMs);
+    if (!alternateUrl.empty() && isHttpsOrLoopbackUrl(alternateUrl))
+        args += L" --alternate " + quoteWindowsArg(alternateUrl);
     if (!trimWide(expectedSha256).empty()) {
         args += L" --sha256 " + quoteWindowsArg(expectedSha256);
     }
@@ -2950,6 +3071,7 @@ UpdateDownloadResult downloadUpdatePackageIsolated(
             if (auto it = msg.find("status"); it != msg.end() && it->is_string()) {
                 result.status = downloadStatusFromString(it->get_ref<const std::string&>());
             }
+            result.usedAlternate = msg.value("usedAlternate", false);
             result.filePath = jsonString(msg, "filePath");
             result.sha256 = jsonString(msg, "sha256");
             if (auto it = msg.find("bytesDownloaded"); it != msg.end() && it->is_number_unsigned()) {
